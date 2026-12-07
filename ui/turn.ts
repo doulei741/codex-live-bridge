@@ -1,0 +1,112 @@
+import { Timeline, button, element, setText, type TimelineEvent } from './timeline';
+import { promptPreview } from './threads.js';
+import { formatUsage } from './ui-utils.js';
+
+export type FileChange = { path: string; kind: string };
+export interface RunSummary {
+  runId: string; title: string; cwd: string; model: string; reasoningEffort: string; mode: string; sandbox: string;
+  source?: string; externalReadOnly?: boolean; conversationId?: string; conversationTitle?: string;
+  status: string; activityPreview?: string; startedAt: number; finishedAt: number | null; durationMs: number;
+  threadId: string | null; resumedFromThreadId?: string | null; exitCode: number | null;
+  eventCount: number; commandCount: number; filesChanged: FileChange[]; usage: Record<string, number> | null;
+  configSource?: { modelSource?: string; effortSource?: string; requestedModel?: string; requestedEffort?: string; capabilityClampedFrom?: string };
+}
+export interface RunDetail extends RunSummary { prompt: string; finalOutput: string; stderr: string; error: string | null; }
+type Actions = {
+  copy: (text: string, target: HTMLElement) => void;
+  file: (file: FileChange, cwd: string) => HTMLElement;
+  attach: (run: RunDetail, btn: HTMLButtonElement) => void;
+  export: (btn: HTMLButtonElement) => void;
+  changed: () => void;
+};
+
+export class Turn {
+  readonly node = element('section', 'dialogue-turn');
+  readonly timeline: Timeline;
+  detail?: RunDetail;
+  cursor = 0;
+  hasMore = true;
+  private summary: RunSummary;
+  private bubble = element('div', 'prompt-bubble');
+  private sender = element('strong', 'sender');
+  private number = element('span', 'turn-number');
+  private time = element('time', 'turn-time');
+  private model = element('span', 'model-chip');
+  private policy = element('span', 'policy-badge');
+  private prompt = element('div', 'prompt-body');
+  private more: HTMLButtonElement;
+  private copy: HTMLButtonElement;
+  private resume: HTMLButtonElement;
+  private attach: HTMLButtonElement;
+  readonly export: HTMLButtonElement;
+  private usage = element('span', 'turn-usage');
+  private promptExpanded = false;
+  private renderedPrompt?: string;
+  constructor(run: RunSummary, actions: Actions) {
+    this.summary = run;
+    this.node.dataset.runId = run.runId;
+    const header = element('header', 'prompt-header');
+    this.copy = button('复制指令', 'micro-btn copy-prompt', () => actions.copy(this.detail?.prompt || '', this.copy));
+    this.more = button('', 'prompt-toggle', () => {
+      this.promptExpanded = !this.promptExpanded;
+      this.showPrompt();
+    });
+    this.time.dateTime = new Date(run.startedAt).toISOString();
+    this.time.textContent = new Date(run.startedAt).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
+    this.time.title = new Date(run.startedAt).toLocaleString();
+    const modelLine = element('div', 'model-line');
+    modelLine.append(this.model, this.policy);
+    header.append(this.sender, this.number, this.time, modelLine, this.copy);
+    this.bubble.append(header, this.prompt, this.more);
+    this.timeline = new Timeline(run, { ...actions, file: file => actions.file(file, this.summary.cwd) });
+    const response = element('div', 'gpt-response');
+    response.append(element('strong', 'sender response-sender', 'GPT · Codex'), this.timeline.rail, this.timeline.replies);
+    const footer = element('footer', 'turn-footer');
+    this.resume = button('复制 resume', 'micro-btn resume-turn', () => {
+      if (this.summary.threadId) actions.copy('codex resume ' + this.summary.threadId, this.resume);
+    });
+    this.export = button('导出 Markdown', 'micro-btn export-thread', () => actions.export(this.export));
+    this.export.title = '复制整个对话的 Markdown';
+    this.attach = button('附加到对话', 'micro-btn attach-turn', () => { if (this.detail) actions.attach(this.detail, this.attach); });
+    footer.append(this.usage, this.resume, this.export, this.attach);
+    this.node.append(this.bubble, response, footer);
+  }
+
+  private showPrompt() {
+    const preview = promptPreview(this.detail?.prompt || '', this.promptExpanded);
+    setText(this.prompt, this.detail ? preview.text || '未记录提示词' : '正在读取提示词…');
+    this.more.hidden = preview.lineCount <= 8;
+    this.more.setAttribute('aria-expanded', String(this.promptExpanded));
+    setText(this.more, this.promptExpanded ? '收起提示词' : '展开完整提示词 (共 ' + preview.lineCount + ' 行)');
+  }
+
+  update(run: RunSummary, index: number, total: number, primary: boolean, canAttach: boolean, events: TimelineEvent[] = [], floor = 0) {
+    this.summary = run;
+    const external = run.source === 'external';
+    setText(this.sender, external ? '外部 CLI → GPT' : 'Gemini → GPT');
+    this.number.hidden = total <= 1;
+    setText(this.number, '第 ' + (index + 1) + ' 轮');
+    setText(this.model, run.model + ' · ' + run.reasoningEffort);
+    this.model.title = run.mode + ' · ' + run.sandbox;
+    const source = run.configSource;
+    const origins = [source?.effortSource, source?.modelSource];
+    const policy = origins.includes('plugin_enforce') ? '强制锁定' : origins.includes('plugin_cap') ? '上限约束' : '';
+    this.policy.hidden = !policy && !source?.capabilityClampedFrom;
+    setText(this.policy, policy || '模型支持范围');
+    this.policy.title = [source?.requestedModel, source?.requestedEffort, source?.capabilityClampedFrom].filter(Boolean).join(' · ');
+    if (this.renderedPrompt !== this.detail?.prompt || !this.detail) {
+      this.renderedPrompt = this.detail?.prompt;
+      this.showPrompt();
+    }
+    this.copy.disabled = !this.detail?.prompt;
+    this.resume.hidden = !run.threadId;
+    this.resume.title = 'codex resume ' + (run.threadId || '');
+    for (const [btn, id] of [[this.resume, 'btn-resume'], [this.attach, 'btn-attach'], [this.export, 'btn-export']] as const) {
+      if (primary) btn.id = id; else btn.removeAttribute('id');
+    }
+    this.attach.hidden = !canAttach;
+    this.attach.disabled = !this.detail;
+    setText(this.usage, formatUsage(run.usage));
+    this.timeline.update(this.detail ? { ...this.detail, ...run } : run, index === total - 1, events, floor);
+  }
+}

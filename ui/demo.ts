@@ -1,0 +1,149 @@
+import type { RunSummary, RunDetail } from './turn';
+import type { TimelineEvent as NormalizedEvent } from './timeline';
+
+export function demoHistory() {
+  const demoPages = new Map<string, {detail: RunDetail; events: NormalizedEvent[]}>();
+  const now = Date.now();
+  const demoRuns: RunSummary[] = [
+    {
+      runId: 'run-live-1',
+      title: '验证 JSONL 事件解析与边界测试',
+      mode: 'exec',
+      model: 'gpt-6.2-sol',
+      reasoningEffort: 'high',
+      sandbox: 'workspace-write',
+      cwd: '/work/codex-bridge',
+      status: 'running',
+      threadId: 'bridge-current',
+      resumedFromThreadId: 'bridge-review',
+      startedAt: now - 42000,
+      finishedAt: null,
+      durationMs: 42000,
+      exitCode: null,
+      eventCount: 7,
+      commandCount: 2,
+      filesChanged: [
+        { path: 'src/event-parser.js', kind: 'add' },
+        { path: 'test/event-parser.test.js', kind: 'add' },
+      ],
+      usage: { input_tokens: 43360, cached_input_tokens: 36864, output_tokens: 612, reasoning_output_tokens: 1200 },
+    },
+    {
+      runId: 'run-prev-0',
+      title: '复核事件流与规范约定',
+      mode: 'review',
+      model: 'gpt-6.2-sol',
+      reasoningEffort: 'high',
+      sandbox: 'read-only',
+      cwd: '/work/codex-bridge',
+      status: 'completed',
+      threadId: 'bridge-review',
+      startedAt: now - 310000,
+      finishedAt: now - 245000,
+      durationMs: 65000,
+      exitCode: 0,
+      eventCount: 11,
+      commandCount: 1,
+      filesChanged: [],
+      usage: { input_tokens: 28100, output_tokens: 420 },
+    },
+  ];
+
+  const demoDetail: RunDetail = {
+    ...demoRuns[0],
+    source: 'bridge', conversationId: 'bridge', conversationTitle: '事件流边界测试', activityPreview: 'npm test',
+    configSource: { modelSource: 'local', effortSource: 'plugin_enforce', requestedEffort: 'ultra' },
+    prompt:
+      '继续上轮审查，补齐事件解析的边界测试。验证 UTF-8 分块、非 JSON 诊断行和输出截断，完成后运行测试。',
+    finalOutput: '',
+    stderr: '',
+    error: null,
+  };
+
+  const demoEvents: NormalizedEvent[] = [
+    {
+      seq: 1,
+      ts: now - 39000,
+      kind: 'agent_message',
+      itemId: 'item_0',
+      status: 'completed',
+      data: { text: "### 事件解析\n已完成 **边界检查**，正在验证 `event-parser.js`。\n- 保留跨分块的 UTF-8 字符\n- 截断超长命令输出\n```js\nconst events = parseCodexLine(line);\n```" },
+    },
+    {
+      seq: 2,
+      ts: now - 34000,
+      kind: 'reasoning',
+      itemId: 'item_r1',
+      status: 'completed',
+      data: { text: 'Need to handle both item.started/updated/completed and non-JSON stderr diagnostic lines without throwing.' },
+    },
+    {
+      seq: 3,
+      ts: now - 29000,
+      startedAt: now - 30400,
+      durationMs: 1400,
+      kind: 'command',
+      itemId: 'item_1',
+      status: 'completed',
+      data: {
+        command: "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -NoProfile -Command 'node --test test/event-parser.test.js'",
+        output: '✔ parses thread.started & turn.completed\n✔ truncates >64KiB command output cleanly\n✔ preserves non-JSON error diagnostics as system_log\nℹ pass 12 / fail 0',
+        exitCode: 0,
+      },
+    },
+    {
+      seq: 4,
+      ts: now - 16000,
+      kind: 'file_change',
+      itemId: 'item_2',
+      status: 'completed',
+      data: {
+        changes: [
+          { path: 'src/event-parser.js', kind: 'add' },
+          { path: 'test/event-parser.test.js', kind: 'add' },
+        ],
+      },
+    },
+    {
+      seq: 5,
+      ts: now - 5000,
+      startedAt: now - 5000,
+      kind: 'command',
+      itemId: 'item_3',
+      status: 'in_progress',
+      data: {
+        command: 'npm test',
+        output: 'Running full test suite across event-parser, run-store, and mcp-server…',
+        exitCode: null,
+      },
+    },
+  ];
+
+  const previous: RunDetail = {
+    ...demoRuns[1], conversationId: 'bridge', conversationTitle: '事件流边界测试',
+    prompt: ['只读复核增量事件流与 SPEC.md 的约定。', '', '请检查以下边界：', '1. 重放已完成事件', '2. UTF-8 字符跨块', '3. 空行和非 JSON 诊断', '4. 长命令输出', '5. 退出码和耗时', '', '按风险优先级给出建议。'].join('\n'), error: null, stderr: '',
+    finalOutput: '## 审查结论\n**建议补测** UTF-8 分块与输出截断。\n1. 补齐边界用例\n2. 运行完整测试',
+  };
+  const previousEvents = [
+    { seq: 1, ts: previous.startedAt, kind: 'system_log', data: {level:'error', text:'发现缺少 UTF-8 分块测试'} },
+    { seq: 2, ts: previous.startedAt + 5000, kind: 'command', status: 'completed', durationMs: 1400,
+      data: { command: "/bin/bash -lc 'node --test test/event-parser.test.js'", output: '12 tests passed', exitCode: 0 } },
+    { seq: 3, ts: previous.finishedAt!, kind: 'run_finished', data: { status:'completed', exitCode:0 } },
+  ];
+  demoPages.set(demoDetail.runId, { detail: demoDetail, events: demoEvents });
+  demoPages.set(previous.runId, { detail: previous, events: previousEvents });
+  const external: RunDetail = { ...demoDetail, runId: 'ext-demo-cli', threadId: 'demo-cli', source: 'external',
+    externalReadOnly: true, conversationId: '', conversationTitle: '', title: '核对演示稿资源', prompt: '检查演示稿中的本地图片链接。', cwd: '/work/roadshow-ppt',
+    startedAt: now - 231000, resumedFromThreadId: null, filesChanged: [], usage: null, commandCount: 0,
+    eventCount: 1, activityPreview: '校验图片链接', configSource: undefined };
+  demoPages.set(external.runId, { detail: external, events: [
+    { seq: 1, ts: now - 2000, kind: 'agent_message', data: { text: '已读取演示稿清单，正在校验图片链接。' } },
+  ] });
+  
+  const robot: RunDetail = { ...previous, runId: 'sim-review', threadId: 'sim-trajectory', resumedFromThreadId: null,
+    conversationTitle: '检查轨迹回放', conversationId: 'simulation', title: '检查轨迹回放', cwd: '/work/robot-sim',
+    prompt: '回放最近一次仿真，检查末端轨迹是否连续。', finalOutput: '轨迹连续，所有采样点均在设定的误差范围内。', commandCount: 0 };
+  demoPages.set(robot.runId, { detail: robot, events: [{seq: 1, ts: robot.finishedAt!, kind: 'agent_message', data: {text: robot.finalOutput}}] });
+  for (const page of demoPages.values()) page.detail.eventCount = page.events.at(-1)?.seq || 0;
+  return demoPages;
+}

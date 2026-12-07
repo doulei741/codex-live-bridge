@@ -1,0 +1,266 @@
+# Codex Bridge 2.0 · Technical specification
+
+## 1. Goal & Scope
+
+Codex Bridge connects Antigravity conversations to local `codex exec --json` processes. The auxiliary pane and global view share one offline MCP App. The runtime targets Node.js 20+ on Windows, macOS and Linux.
+
+When Gemini delegates work to Codex:
+1. Gemini calls `codex_start` to spawn a fresh or resumed Codex exec process asynchronously. The tool returns the new bridge run ID in `structuredContent.activeRunId` and in the model-facing text.
+2. Because `codex_start` finishes immediately and binds to `ui://codex-bridge/monitor.html` (`aux_pane`), Antigravity automatically opens/updates the **"Codex Live"** side pane.
+3. The side pane reads `app_get_state` immediately on selection and drains available pages. During a live run a pending 2 s request wakes on a new event or lifecycle change. The monitor shows prompt, messages, commands, outputs, file changes, token usage, elapsed time and thread ID. It supports stopping a run.
+4. Gemini immediately calls `codex_wait({ run_id })` to wait for completion and receive the structured final result for independent verification.
+
+---
+
+## 2. Directory Layout
+
+Paths below are relative to the plugin checkout.
+
+- **UI, plugin metadata and documentation**:
+  - `ui/*` (monitor, timeline and presentation helpers, template and styles)
+  - `plugin/*` (`plugin/plugin.json`, `plugin/mcp_config.json`, `plugin/rules/AGENTS.md`, `plugin/assets/logo.svg`)
+  - `SPEC.md`
+- **CommonJS runtime and tests**:
+  - `src/event-parser.js`
+  - `src/codex-runner.js`
+  - `src/external-session-watcher.js` tails persisted CLI sessions.
+  - `src/settings-store.js` loads shared policy and the model catalog. Both stores use `src/atomic-json.js` for atomic publication.
+  - `src/run-store.js`
+  - `src/mcp-server.js`
+  - `src/usage.js` formats token telemetry for the UI and the model-facing wait result.
+  - `test/event-parser.test.js`
+  - `test/run-store.test.js`
+  - `test/mcp-server.test.js`
+  - `test/codex-runner.test.js` and `test/ui-utils.test.js`
+- **Build & Install Scripts**:
+  - `scripts/build.mjs`
+  - `scripts/install-plugin.mjs`, `install.sh` and `install.ps1` install the checked-in bundle on a fresh clone.
+  - `scripts/test.mjs` runs suites with a temporary home, working directory, Codex configuration and plugin data.
+  - `scripts/bench.mjs` compares retained heap in fresh V8 processes and measures the isolated stdio round trip.
+
+---
+
+## 3. Core Contracts
+
+### 3.1 Model & Safety Guardrails
+- Resolve model and effort at run start. Read top-level quoted scalars from `$CODEX_HOME/config.toml`, or `~/.codex/config.toml` when `CODEX_HOME` is unset. Ignore unrelated keys, comments, profiles, and unavailable or malformed settings.
+- The shared settings file contains `model`, `reasoningEffort`, `policyMode` and `updatedAt`. Defaults are `auto`, `auto`, `enforce` and `null`. Atomic partial updates serialize across processes. Both RPC reads and dispatch check for changes immediately.
+- The ordinary model order is explicit → local → `gpt-6.2-sol`. The ordinary effort order is explicit → `max_effort` environment → local → `high` (review) or `medium` (exec). The runner accepts `extra_high` as an alias for `xhigh`.
+- Enforce mode puts each non-auto plugin field first. Cap mode pins a non-auto model and limits the ordinary effort to a non-auto ceiling. Default mode inserts each non-auto plugin field immediately after its explicit argument. Auto delegates that field to the ordinary order.
+- Resolve capabilities from the Codex model cache (array or `{ models }`), with a built-in fallback catalog. Prefer the highest supported effort at or below the chosen level. A hard cap below the minimum supported effort produces a preview error and prevents dispatch. Record model and effort sources and the explicit requests in `configSource`.
+- Run metadata records the effort passed to the CLI. With `gpt-6.2-sol` and a loopback Responses provider, the installed `0.171.0-alpha.13.2` CLI sent `xhigh` upstream for `ultra` and passed `max` through. This occurred on both fresh and resumed turns.
+- Allowed `sandbox`: `"workspace-write" | "read-only"`.
+  - Review always forces `read-only`, including resumed reviews.
+- `resolveCodexBinary(platform, env, homeDir)` tries an existing `CODEX_CLI_PATH` first, then the locations below in order.
+
+| Platform | Discovery after the override |
+| --- | --- |
+| Windows | Newest executable by modification time under `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe`, then `codex.exe` from PATH. |
+| macOS | `/Applications/Codex.app/Contents/Resources/codex`, the same bundle under `~/Applications`, `/opt/homebrew/bin/codex`, `/usr/local/bin/codex`, `~/.local/bin/codex`, then `codex`. |
+| Ubuntu / Linux | `/usr/lib/chatgpt/resources/codex`, `/usr/local/bin/codex`, `/usr/bin/codex`, `~/.local/bin/codex`, `~/.npm-global/bin/codex`, then `codex`. |
+
+- Prompt MUST be piped via `stdin` (`-` flag) so non-TTY invocations never hang.
+- Always pass `--json` and `--skip-git-repo-check` (unless `skipGitRepoCheck === false`).
+- `ephemeral` defaults to `false` so Codex persists the session and `codex resume <thread_id>` works.
+- Timeout defaults to `600000` ms (clamped `5000..1800000`).
+
+### 3.2 Normalized Event Schema (`src/event-parser.js`)
+
+Export:
+- `parseCodexLine(line: string): ParsedEvent[]`
+- `extractChangedFiles(events: NormalizedEvent[]): Array<{ path: string, kind: string }>`
+
+Every event stored in `RunStore` has:
+```ts
+interface NormalizedEvent {
+  seq: number;          // 1-based monotonic per run
+  ts: number;           // epoch ms
+  kind:
+    | 'run_started'
+    | 'thread_started'
+    | 'turn_started'
+    | 'agent_message'
+    | 'reasoning'
+    | 'command'
+    | 'file_change'
+    | 'tool_call'
+    | 'web_search'
+    | 'todo_list'
+    | 'turn_completed'
+    | 'system_log'
+    | 'run_finished';
+  itemId?: string;      // stable ID for start -> update -> complete merging in UI
+  startedAt?: number;   // first observation of this item, epoch ms
+  durationMs?: number | null; // observed elapsed ms; null for a lone completion
+  status?: 'in_progress' | 'completed' | 'failed' | 'killed' | 'timed_out';
+  data: Record<string, unknown>;
+}
+```
+
+Mapping from real `codex exec --json` (`codex-cli 0.171.0`) stdout lines:
+1. Blank lines → `[]`.
+2. Non-JSON lines (e.g. `2026-... ERROR codex_models_manager...`) → `[{ kind: 'system_log', data: { level: line.includes('ERROR') ? 'error' : 'info', text: truncated } }]`.
+3. `type === 'thread.started'` → `{ kind: 'thread_started', data: { threadId: obj.thread_id } }`.
+4. `type === 'turn.started'` → `{ kind: 'turn_started', data: {} }`.
+5. `type === 'turn.completed'` → `{ kind: 'turn_completed', data: { usage: obj.usage || null } }`.
+6. `type === 'turn.failed'` or `type === 'error'` → `{ kind: 'system_log', data: { level: 'error', text: obj.message || obj.error?.message || JSON.stringify(obj) } }`.
+7. `type === 'item.started' | 'item.updated' | 'item.completed'` with `item = obj.item`:
+   - `phaseStatus`: `'completed'` if `item.completed` (or `item.status === 'completed'`), `'failed'` if `item.status === 'failed'`, else `'in_progress'`.
+   - `item.type === 'agent_message'`: `{ kind: 'agent_message', itemId: item.id, status: phaseStatus, data: { text: item.text || '' } }`
+   - `item.type === 'reasoning'`: `{ kind: 'reasoning', itemId: item.id, status: phaseStatus, data: { text: item.text || (Array.isArray(item.summary) ? item.summary.join('\n') : '') } }`
+   - `item.type === 'command_execution'`: `{ kind: 'command', itemId: item.id, status: phaseStatus, data: { command: item.command || '', output: truncate(item.aggregated_output || '', 65536), exitCode: item.exit_code ?? null } }`
+   - `item.type === 'file_change'`: `{ kind: 'file_change', itemId: item.id, status: phaseStatus, data: { changes: normalizeChanges(item.changes) } }`
+   - `item.type === 'mcp_tool_call'`: `{ kind: 'tool_call', itemId: item.id, status: phaseStatus, data: { server: item.server || '', tool: item.tool || '', arguments: item.arguments, result: truncateJson(item.result, 16384), error: item.error || null } }`
+   - `item.type === 'web_search'`: `{ kind: 'web_search', itemId: item.id, status: phaseStatus, data: { query: item.query || '' } }`
+   - `collab_tool_call` produces a subagent tool row with its tool name and bounded agent-state result. Agent messages retain reported `commentary` and `final_answer` phases. Commentary appears in the dialogue without replacing the final answer. Older CLI versions can omit the phase. [Codex exec event types](https://github.com/openai/codex/blob/main/codex-rs/exec/src/exec_events.rs)
+   - `item.type === 'todo_list'`: `{ kind: 'todo_list', itemId: item.id, status: phaseStatus, data: { items: Array.isArray(item.items) ? item.items : [] } }`
+   - `item.type === 'error'`: `{ kind: 'system_log', itemId: item.id, status: 'failed', data: { level: 'error', text: item.message || JSON.stringify(item) } }`
+   - Any unknown `item.type`: `{ kind: 'system_log', itemId: item.id, status: phaseStatus, data: { level: 'info', text: `[${item.type}] ${truncateJson(item, 4096)}` } }`
+
+Truncation rule:
+- Any single `output` / `text` field exceeding 65,536 chars MUST be truncated cleanly with suffix `\n... [truncated N chars]`.
+
+### 3.3 Run Store (`src/run-store.js`)
+
+The store persists details and events in `${dataDir}/runs/<runId>.json`. Publication is atomic, debounced during execution and immediate on bridge start and completion. All running runs are hot. Up to six durably saved finished runs share an access-ordered LRU. A cold entry retains its summary and snapshot bookkeeping with `events: null`. `getRun` and `getEvents` rehydrate and promote it. Listing summaries does not rehydrate. Without a data directory the store retains all payloads in memory. During a disk outage it keeps the only complete copy until publication succeeds.
+
+Data structures:
+```ts
+interface RunSummary {
+  runId: string;
+  source: 'bridge' | 'external';
+  externalReadOnly?: boolean;
+  activityPreview?: string;
+  configSource?: { modelSource: string; effortSource: string; requestedModel?: string; requestedEffort?: string; capabilityClampedFrom?: string };
+  title: string;
+  conversationId?: string | null;
+  conversationTitle?: string | null;
+  mode: 'exec' | 'review';
+  model: string;
+  reasoningEffort: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+  sandbox: 'workspace-write' | 'read-only';
+  cwd: string;
+  status: 'running' | 'completed' | 'failed' | 'killed' | 'timed_out';
+  threadId: string | null;
+  resumedFromThreadId: string | null;
+  startedAt: number;
+  finishedAt: number | null;
+  durationMs: number;
+  exitCode: number | null;
+  eventCount: number;
+  commandCount: number;
+  filesChanged: Array<{ path: string; kind: string }>;
+  usage: {
+    input_tokens?: number;
+    cached_input_tokens?: number;
+    output_tokens?: number;
+    reasoning_output_tokens?: number;
+  } | null;
+}
+
+interface RunDetail extends RunSummary {
+  prompt: string;
+  finalOutput: string;
+  stderr: string;
+  error: string | null;
+}
+```
+
+Requirements:
+- Max events per run: `2000` (if exceeded, drop oldest non-terminal events or cap gracefully while keeping monotonic `seq`).
+- Max retained runs per source: `50` (newest first; never evict a `running` run).
+- `getEvents(runId, afterSeq = 0, limit = 200)` returns `{ events, nextSeq, hasMore, firstRetainedSeq }`. The monitor uses the retention boundary when trimming its DOM. A client cursor ahead of a recovered server snapshot gets `resetCursor: true` and replays retained events.
+- `waitForChange(runId, afterSeq, waitMs)` checks the cursor at subscription time. Matching appends resolve the promise in the same event-loop turn. Creation, terminal transitions and clearing finished history wake all subscribers. Timeout and notification both detach the subscription, clear its timer and release empty listener sets.
+- The store clocks items across updates using distinct maps per run. Running items show elapsed wall time since their first observation. The terminal event carries the final measured duration. Old snapshots with retained item pairs can reconstruct timing on load.
+- Snapshot publication retries transient Windows `EPERM`, `EBUSY` and `EACCES` errors with bounded backoff. A fully written snapshot that still cannot be renamed is recoverable on startup using its event count.
+- `waitForRun(runId, timeoutMs)` resolves immediately if run is already terminal, or resolves as soon as run finishes, or resolves with `{ timedOutWaiting: true, run }` if `timeoutMs` elapses (note: `waitForRun` timeout does NOT kill the run unless explicitly killed — it returns current live progress so Gemini can call `codex_wait` again).
+- `codex_wait` defaults to 120,000 ms. The tool accepts nonnegative integer deadlines up to an effective 150,000 ms to stay within the host's 180 s RPC timeout. A checkpoint returns `timedOutWaiting: true` and the current live run. Call again with the same bridge run ID.
+- `clearFinishedRuns()` removes non-running runs from store & disk index; never touches `running` runs.
+- Each bridge snapshot carries its writer PID outside the public run metadata. A periodic directory scan imports snapshots from siblings, detects removals, skips unchanged files and wakes subscribers. An exited owner permits crash recovery. Legacy records receive a ten-minute freshness window before being considered interrupted. Only the process holding the original child handle may stop it.
+- The external watcher discovers root CLI turns from today's and yesterday's rollout directories. It tracks byte offsets, retains incomplete UTF-8 characters and lines, and bounds reads per pass. Directory notifications supplement periodic polling. All discovery handles are released on close.
+- Tool calls mark the watcher active. Discovery runs every second while a client has been active within 30 seconds or an external run is running. Idle discovery runs every 15 seconds. A client call or filesystem notification restores the active cadence. The tailer also releases heavy fields after a terminal external snapshot.
+- Use session metadata and turn attribution to identify exec runs. Skip child threads and prefer bridge runs with a matching thread ID. External IDs use the `ext-` prefix. Expose completed messages, commands and timing, changes, reasoning, subagent activity, extension searches/tools and image views using the existing timeline vocabulary. Keep model, effort, sandbox, prompt, final answer and token counters in the run detail.
+- The most recent turn-start and terminal records determine status. An interrupted abort is killed, other aborts fail. A quiet incomplete turn beyond ten minutes is considered failed unless a live writer lock is detected. The monitor reads external history from rollout files. Clearing a monitor entry leaves the underlying rollout intact.
+- When a bridge dispatch resumes an observed, completed CLI turn, that earlier external turn remains part of the dialogue. The watcher leaves the continuation to the bridge so the new round appears once.
+
+### 3.4 Codex Runner (`src/codex-runner.js`)
+
+- Exports `resolveCodexBinary()`, `readLocalCodexConfig()`, `clampReasoningEffort(effort, fallback)`, `isValidResumeThreadId()`, `startCodexRun({ runStore, ...options })`, and `killRun(runId)`.
+- For follow-up work, pass the prior `threadId` as `resume_thread_id`. Each invocation creates its own bridge run, tracks `resumedFromThreadId`, and passes the prompt on stdin. A missing or expired Codex session surfaces as a failed run. Use persistent sessions for work that needs a follow-up.
+- Fresh runs set the sandbox and working directory with exec flags. Resumed runs use `codex exec resume --json --model <model> -c model_reasoning_effort="<effort>" -c sandbox_mode="<sandbox>" -o <file> [--skip-git-repo-check] [--ephemeral] <thread_id> -`, with the working directory supplied to `spawn`.
+- Supports dependency injection (`spawnImpl` or `codexBinOverride`) for deterministic unit & integration tests without invoking live OpenAI APIs!
+- Handles line-buffered UTF-8 streaming across arbitrary chunk boundaries (including `\r\n` and multi-byte UTF-8 characters split across chunks).
+- Tracks the last `agent_message` text as `finalOutput` (fallback to `-o outFile` if present, cleaned up safely on close/error).
+- Killing a run on Windows: sends `child.kill()` and invokes `taskkill /pid <pid> /T /F` (best-effort, ignoring errors if already exited) so grandchild PowerShell/node processes do not linger.
+- Guarantees idempotent completion: `close`, `error`, `kill`, and `timeout` races can only transition a run to a terminal state ONCE.
+- On macOS and Linux the child leads a detached process group. Termination sends `SIGTERM` to the group and schedules an unref’d `SIGKILL` after 1500 ms for surviving descendants. If the group cannot be signaled, the runner falls back to its child.
+
+### 3.5 MCP Server (`src/mcp-server.js`)
+
+Stdio JSON-RPC 2.0 MCP server supporting:
+- CLI flags: `--data-dir <path>` (defaults to `process.env.CODEX_BRIDGE_DATA_DIR || os.tmpdir()/codex-bridge-data`).
+- `initialize` returns `capabilities: { tools: {}, resources: {} }` and `serverInfo: { name: 'codex-bridge', version: '2.0.0' }`.
+- `ping`: `{}`.
+- `resources/list`: lists `ui://codex-bridge/monitor.html` (`mimeType: "text/html;profile=mcp-app"`, `_meta: { ui: { prefersBorder: false } }`).
+- `resources/read`: reads HTML fresh from `process.env.CODEX_BRIDGE_UI_HTML || path.join(__dirname, '..', 'dist', 'ui.html')` with `mimeType: "text/html;profile=mcp-app"`.
+- `tools/list`: exposes:
+  1. `codex_start` (with `_meta.ui.resourceUri = "ui://codex-bridge/monitor.html"` and `_meta["com.google.antigravity/ui"].entrypoints = [{ type: "aux_pane", title: "Codex Live" }, { type: "global", title: "Codex Live" }]`). **All parameters optional** so `{}` opens the monitor cleanly.
+  2. `codex_wait` (required: `run_id`, optional: `wait_timeout_ms`).
+  3. `codex_status` (optional: `run_id`).
+  4. `codex_kill` (required: `run_id`).
+  5. `app_get_state` (app-only) accepts an optional `selected_run_id`, `after_seq`, `limit`, `known_run_count`, `known_status`, and integer `wait_ms` (default 0, clamped to 0–2500). Pending events, changed selection/count/status, or an absent requested run return immediately. After a wake, rebuild the snapshot so the sidebar sees lifecycle changes. Large pages observe a 384 KiB event budget and always return at least the next available event. Follow `hasMore` with `nextSeq`.
+  6. `app_kill_run` (`_meta: { ui: { visibility: ["app"] } }`).
+  7. `app_clear_finished` (`_meta: { ui: { visibility: ["app"] } }`).
+  8. `app_get_settings` and `app_update_settings` are app-only. Both return `{ settings, localConfig, availableModels, effectivePreview }`. The update accepts a partial object with `model`, `reasoning_effort` and `policy_mode`. Invalid parameters return RPC error `-32602`.
+- `app_get_state` and `codex_start` include a compact `settingsSummary`. Start and wait text explain applied policy. The preview uses a new exec with automatic arguments.
+- Size safety: `structuredContent` returned from `codex_start` MUST stay compact (< 256 KiB, well under Antigravity's 1 MiB trajectory cap).
+
+### 3.6 Monitor
+
+- `codex_start` accepts optional strings `conversation_id` and `conversation_title`. Gemini supplies a topic title and reuses the host ID when available. Each round has its own bridge run ID.
+- `ui/threads.js` groups runs into connected components. A nonempty conversation ID joins turns in the same normalized workspace. Codex thread and resume IDs connect turns transitively. Titles label conversations. The oldest retained run identifies a group, and its turns read oldest first.
+- The workspace filters use full normalized paths. Basenames label workspace groups and tooltips show the full paths. The active strip spans workspaces at every width. The sidebar appears at 780 px, with compact selectors below that breakpoint.
+- Each turn has a prompt bubble, execution rail, Markdown reply and action footer. Prompts of up to eight lines appear in full. Longer prompts start with six complete lines. An open rail mounts command output only for visible, expanded commands, including those opened automatically for active commands and nonzero exits. Timers and polling pause when hidden. Revealing the pane starts an immediate read.
+- The topbar opens inline model, effort and policy controls. Model capabilities disable unsupported choices. A save applies to the next dispatch. Both demo themes provide concurrent bridge/external examples and in-memory settings.
+
+- Keep a timeline node per item or standalone sequence. Merge phases by item ID. Preserve command expansion, selected output text and output scroll during incremental updates. A generation identifies the selected run and invalidates requests after a switch or stop.
+- Render the supported Markdown subset for messages and final answers. Escape user content before emitting headings, lists, emphasis, inline code and copyable fenced code. Keep shell wrappers available in command details, tooltips, copy and export.
+- Filter counts reflect timeline items. Search with `/`, clear with Escape, move between runs with `j` and `k`, expand or collapse command output, or jump to the live step above the footer.
+- The Markdown export traverses every turn of the selected thread in order, including metadata, prompts, retained commands and outputs, changed files, commentary and final answers. Export is available after the view drains the thread’s pages. The model-facing completion and UI show input, cache hit percentage, output and reasoning token counts when supplied.
+- Only offer `updateModelContext` when advertised. It attaches a concise summary of the selected run for the next conversation turn. File viewing uses the SDK request mechanism with the Antigravity `toggle-aux-pane` method, `fileView`, a file URI and a validated result. The server relays the client's negotiated `com.google.antigravity/ui` aux-pane entrypoint in `hostSupportsAuxPane`; the view also checks its host capabilities. Other hosts can still read the changed paths. [Antigravity MCP Apps](https://antigravity.google/docs/mcp-apps/)
+
+### 3.7 Implementation choices
+
+- Reuse the installed Apache-2.0 Codex CLI for session storage and resume. Its argument parser defines distinct fresh and resume commands. The bridge only needs two top-level TOML settings. A general-purpose TOML package would add runtime modules to the installed plugin. [Codex parser](https://github.com/openai/codex/blob/main/codex-rs/exec/src/cli.rs) · [@iarna/toml parser](https://github.com/iarna/iarna-toml/blob/latest/lib/toml-parser.js)
+- Use Node's built-in timers and filesystem APIs in the CommonJS server. The Windows rename fallback in graceful-fs is asynchronous and expects an absent destination. The bridge publishes replacements synchronously with bounded retries. [Node timers](https://github.com/nodejs/node/blob/main/lib/timers.js) · [graceful-fs rename implementation](https://github.com/isaacs/node-graceful-fs/blob/main/polyfills.js)
+- Reviewed MIT-licensed node-tail 2.2.6, which attaches a Tail instance to a known file. The bridge needs discovery across date directories, shared byte budgets and session ownership, so it uses Node filesystem primitives and the existing event schema. [node-tail documentation](https://github.com/lucagrulla/node-tail) · [implementation](https://github.com/lucagrulla/node-tail/blob/master/src/tail.js)
+- Reviewed npm's ISC-licensed write-file-atomic 8.0.0. It introduces a runtime dependency and queues same-path writes within one Node process. Settings reuse the bridge's Windows rename retry helper and serialize read-modify-write across processes. [documentation and releases](https://github.com/npm/write-file-atomic) · [implementation](https://github.com/npm/write-file-atomic/blob/main/lib/index.js)
+- Bundle the official `@modelcontextprotocol/ext-apps` public entry and share Zod with the `zod/mini` response schema for `toggle-aux-pane`. The pinned SDK’s `Protocol.request` calls the compatibility layer’s `safeParse`; Mini schemas take its Zod 4 branch. The build retains English and Simplified Chinese diagnostic dictionaries, emits UTF-8 directly and minifies CSS. The prebundled `app-with-deps` entry embeds a separate validator runtime. Distributed licenses are in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt). [App implementation](https://github.com/modelcontextprotocol/ext-apps/blob/main/src/app.ts) · [SDK protocol](https://github.com/modelcontextprotocol/typescript-sdk/blob/v1.x/src/shared/protocol.ts) · [Zod Mini](https://github.com/colinhacks/zod/tree/main/packages/zod/src/v4/mini)
+- The markdown-it renderer implements a broader token pipeline, and morphdom accepts a target DOM tree. The monitor needs a small escape-first markup subset and already receives an item ID and sequence for each incremental edit. [markdown-it renderer](https://github.com/markdown-it/markdown-it/blob/14.1.0/lib/renderer.mjs) · [morphdom reconciler](https://github.com/patrick-steele-idem/morphdom/blob/master/src/morphdom.js)
+- The ISC-licensed lru-cache package supplies general eviction policies. A native insertion-ordered Set lets RunStore tie eviction to durable snapshot publication without adding a server dependency. The MIT-licensed path-browserify package implements POSIX paths. The workspace helper also handles Windows drive and UNC paths in the browser. [lru-cache implementation](https://github.com/isaacs/node-lru-cache/blob/main/src/index.ts) · [path-browserify](https://github.com/browserify/path-browserify)
+
+---
+
+## 4. Verification & Acceptance Criteria
+
+1. `npm run build` produces a self-contained single-file `dist/ui.html` under 350 KiB using the official MCP Apps SDK.
+2. `npm test` (`node --test`) passes 100% with zero skipped tests, covering:
+   - Real `codex-cli 0.171.0` JSONL samples, split UTF-8 chunks, malformed/non-JSON diagnostic lines, 64 KiB truncation, unknown item types.
+   - Concurrent runs, cursor pagination (`after_seq`), persistence reload + stale-running recovery, `clearFinishedRuns` preserving active runs, idempotent kill/timeout/close races.
+   - Long-poll wakeup, bounded timeout and cleanup, backlog draining, local config precedence, resume arguments, item timing, retry and recovery of locked snapshots, Markdown escaping, report generation, and polling-generation races.
+   - End-to-end MCP JSON-RPC stdio flow: `initialize`, `resources/list`, `resources/read`, `tools/list` (`_meta` verification), `codex_start({})` monitor-only mode, `codex_start({ prompt, cwd })` → `app_get_state` incremental streaming → `codex_wait` final result, and `app_kill_run` live termination.
+3. Installation tests use a checkout without `node_modules`, a temporary installation and an MCP handshake. The GitHub Actions matrix builds and tests on Windows, macOS and Ubuntu with Node 20.
+4. Check the built monitor in narrow (360–520 px) and wide (780 px and up) layouts in light and dark themes. `npm run test:browser` exercises delayed replies, host capabilities, selection and inner scroll in the built iframe using Playwright's Chromium driver. [Chromium driver](https://github.com/microsoft/playwright/blob/v1.58.2/packages/playwright-core/src/server/chromium/chromium.ts)
+5. `node scripts/bench.mjs` reports uncompressed HTML size, post-GC heap delta for 50 runs × 200 events with 1 KiB command output, and p50/p95/max latency across 32 timestamped JSONL records through the stdio server.
+
+### Local v2 release measurements
+
+The Windows verification run passed 84 unit/integration tests and 12 Chromium browser tests with zero failures and zero skips. Layout checks covered 360, 520, 780 and 1024 px in both themes. Platform-injected tests exercised all three discovery paths and POSIX signals. Native macOS and Ubuntu checks are configured in CI and remain unverified in this checkout.
+
+| Measurement | Result |
+| --- | --- |
+| Standalone HTML | 457,587 → 325,459 bytes (446.86 → 317.83 KiB), saving 132,128 bytes or 28.87% |
+| Retained V8 heap, 50 finished runs × 200 events | 12.27 MiB all-hot, 1.78 MiB tiered, 85.5% reduction |
+| JSONL emission to MCP client over stdio, 32 samples | p50 1.08 ms, p95 1.76 ms, maximum 2.16 ms |
+
+The original monitor already used Zod Mini alongside `app-with-deps`. In a minified UTF-8 probe containing only the SDK App and theme helpers, the prebundled entry occupied 327,418 bytes. The public entry occupied 451,674 bytes with the default locale catalog and 260,942 bytes with the two selected dictionaries. The production HTML measurement includes the dialogue UI, schema, CSS, template and demo.

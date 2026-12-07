@@ -1,0 +1,23 @@
+{
+  "name": "codex-bridge",
+  "version": "2.0.0",
+  "description": "Multi-conversation Codex CLI monitor and MCP bridge for Antigravity",
+  "private": true,
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node scripts/test.mjs",
+    "test:browser": "node scripts/test.mjs --browser",
+    "install-plugin": "node scripts/install-plugin.mjs",
+    "bench": "node scripts/bench.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.7.5",
+    "zod": "^4.6.7",
+    "esbuild": "^0.25.0",
+    "playwright-core": "1.58.2"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

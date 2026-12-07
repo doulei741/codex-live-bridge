@@ -1,0 +1,345 @@
+'use strict';
+
+const { after, before, test } = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const fs = require('node:fs');
+const os = require('node:os');
+const { pathToFileURL } = require('node:url');
+const { chromium } = require(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core');
+const { openMonitor, command, filePath, output } = require('./host.cjs');
+
+let browser;
+before(async () => {
+  const paths = {
+    win32: [
+      path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft/Edge/Application/msedge.exe'),
+      path.join(process.env.ProgramFiles || '', 'Google/Chrome/Application/chrome.exe'),
+    ],
+    darwin: ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Chromium.app/Contents/MacOS/Chromium'],
+    linux: ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/opt/google/chrome/chrome'],
+  };
+  const installed = [chromium.executablePath(), ...(paths[process.platform] || [])];
+  const executablePath = process.env.BROWSER_EXECUTABLE || installed.find(file => fs.existsSync(file));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-browser-'));
+  Object.assign(process.env, { HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, '.codex'),
+    CODEX_BRIDGE_DATA_DIR: path.join(home, 'data'), XDG_CONFIG_HOME: path.join(home, 'config'),
+    XDG_CACHE_HOME: path.join(home, 'cache') });
+  fs.mkdirSync(process.env.CODEX_HOME);
+  fs.copyFileSync(path.join(__dirname, 'fixtures', 'models_cache.json'), path.join(process.env.CODEX_HOME, 'models_cache.json'));
+  browser = await chromium.launch({ executablePath });
+});
+after(async () => { await browser?.close(); });
+
+test('streamed command revisions preserve the output node, selected text and scroll position', async t => {
+  const { page, panel, nextPoll, deliver, call, updateCommand } = await openMonitor(t, browser);
+  const pre = panel.locator('pre.cmd-output');
+  await pre.evaluate(node => {
+    window.originalPre = node;
+    window.originalRow = node.closest('article');
+    node.scrollTop = 80;
+    window.originalScroll = node.scrollTop;
+    const range = document.createRange();
+    range.setStart(node.firstChild, 0);
+    range.setEnd(node.firstChild, 'Output line 0'.length);
+    const selection = getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
+  const pending = await nextPoll();
+  updateCommand(2);
+  await deliver(pending, await call(pending.params));
+  await pre.filter({ hasText: 'Progress 2' }).waitFor();
+  const state = await pre.evaluate(node => ({
+    sameNode: node === window.originalPre, sameRow: node.closest('article') === window.originalRow,
+    selection: String(getSelection()), scroll: node.scrollTop, originalScroll: window.originalScroll,
+  }));
+  assert.ok(state.sameNode && state.sameRow);
+  assert.equal(state.selection, 'Output line 0');
+  assert.ok(state.originalScroll > 0);
+  assert.equal(state.scroll, state.originalScroll);
+  await page.setViewportSize({ width: 1000, height: 480 });
+  const viewport = panel.locator('#stream-viewport');
+  assert.ok(await viewport.evaluate(el => el.scrollHeight - el.clientHeight > 36));
+  await viewport.evaluate(el => { el.scrollTop = 0; el.dispatchEvent(new Event('scroll')); });
+  await panel.locator('#active-bar').waitFor();
+  assert.match(await panel.locator('#active-step').textContent(), /npm test/);
+  await panel.locator('#btn-jump-live').click();
+  await panel.locator('#active-bar').waitFor({ state: 'hidden' });
+});
+
+test('switch and kill ignore stale poll responses and immediately refresh the selected run', async t => {
+  const { page, panel, live, previous, nextPoll, deliver } = await openMonitor(t, browser);
+  const beforeSwitch = await nextPoll();
+  await panel.locator('#btn-expand-all').press('j');
+  const title = panel.locator('#run-title');
+  await title.filter({ hasText: previous.title }).waitFor();
+  assert.ok(await page.evaluate(id => window.requests.some(({ params }) =>
+    params?.name === 'app_get_state' && params.arguments.selected_run_id === id && params.arguments.wait_ms === 0), previous.runId));
+  await deliver(beforeSwitch);
+  assert.equal(await title.textContent(), previous.title);
+  await panel.getByText('Reviewed', { exact: true }).waitFor();
+
+  await panel.locator('#btn-export').press('k');
+  await title.filter({ hasText: live.title }).waitFor();
+  const beforeKill = await nextPoll();
+  await panel.locator('#btn-kill').click();
+  await panel.locator('#btn-kill').waitFor({ state: 'hidden' });
+  await deliver(beforeKill);
+  assert.ok(!await panel.locator('#btn-kill').isVisible());
+  assert.equal(await page.evaluate(() => window.requests.filter(({ params }) => params?.name === 'app_kill_run').length), 1);
+});
+
+const fileMethod = 'com.google.antigravity/toggle-aux-pane';
+
+test('concurrent CLI activity is selectable from both layouts, read-only, and timed while viewing history', async t => {
+  const { page, panel, live, previous, store, nextPoll, deliver, call } = await openMonitor(t, browser);
+  const pending = await nextPoll();
+  const cli = { ...live, runId: 'ext-fixture', threadId: 'fixture', title: 'CLI audit', source: 'external',
+    cwd: '/work/payments', startedAt: live.startedAt - 20000, eventCount: 1 };
+  store.upsertExternal(cli, [{ seq: 1, ts: cli.startedAt, kind: 'agent_message', data: { text: 'CLI reply' } }]);
+  await deliver(pending, await call(pending.params));
+  await panel.locator('#active-runs-label').filter({ hasText: '运行中 (2)' }).waitFor();
+  const cards = panel.locator('#active-runs-strip .active-run');
+  assert.equal(await cards.count(), 2);
+  const groups = panel.locator('details.workspace-group');
+  assert.equal(await groups.count(), 2);
+  assert.match((await groups.locator('summary').allTextContents()).join(' '), /QA project/);
+  await cards.filter({ hasText: 'CLI audit' }).click();
+  await panel.locator('#run-title').filter({ hasText: 'CLI audit' }).waitFor();
+  const cliCard = await cards.filter({ hasText: 'CLI audit' }).textContent();
+  assert.ok(cliCard.includes('payments') && cliCard.includes('外部 CLI'));
+  assert.equal(await panel.locator('#btn-kill').isDisabled(), true);
+  assert.match(await panel.locator('#btn-kill').getAttribute('title'), /终端|只读/);
+  await page.setViewportSize({ width: 360, height: 800 });
+  const select = panel.locator('#run-select');
+  const selectGroups = await select.locator('optgroup').evaluateAll(groups => groups.map(g => g.label));
+  assert.match(selectGroups.join(' '), /QA project/);
+  await select.selectOption(previous.runId);
+  await panel.locator('#run-title').filter({ hasText: previous.title }).waitFor();
+  assert.ok(!await panel.locator('#btn-kill').isVisible());
+  const times = await cards.locator('.active-timer').allTextContents();
+  await panel.waitForFunction(old => [...document.querySelectorAll('.active-timer')].every((n, i) => n.textContent !== old[i]), times);
+  await cards.filter({ hasText: live.title }).click();
+  await panel.locator('#run-title').filter({ hasText: live.title }).waitFor();
+  assert.equal(await panel.locator('#btn-kill').isEnabled(), true);
+});
+
+test('settings controls dispatch partial RPC updates and sync across a held poll and another pane', async t => {
+  const { page, panel, nextPoll, deliver, call } = await openMonitor(t, browser);
+  const pending = await nextPoll();
+  const trigger = panel.locator('#settings-trigger');
+  await trigger.click();
+  const model = panel.locator('#settings-model');
+  await model.selectOption('fixture-mini');
+  await trigger.filter({ hasText: 'fixture-mini' }).waitFor();
+  assert.ok(await panel.locator('[data-effort=ultra]').isDisabled());
+  await panel.locator('[data-effort=high]').click();
+  await trigger.filter({ hasText: 'fixture-mini / high' }).waitFor();
+  await panel.locator('[data-policy=cap]').click();
+  await trigger.filter({ hasText: '上限' }).waitFor();
+  await panel.locator('#settings-status').filter({ hasText: '已保存' }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.requests.filter(r => r.params?.name === 'app_update_settings').map(r => r.params.arguments)),
+    [{ model: 'fixture-mini' }, { reasoning_effort: 'high' }, { policy_mode: 'cap' }]);
+  await deliver(pending);
+  assert.match(await trigger.textContent(), /上限/);
+  const fresh = await nextPoll();
+  await call({ name: 'app_update_settings', arguments: { model: 'fixture-full', policy_mode: 'default' } });
+  await deliver(fresh, await call(fresh.params));
+  await panel.waitForFunction(() => document.querySelector('#settings-model').value === 'fixture-full');
+  assert.ok(await panel.locator('[data-effort=ultra]').isEnabled());
+  await panel.locator('#settings-reset').click();
+  await panel.waitForFunction(() => document.querySelector('#settings-model').value === 'auto');
+  assert.equal(await panel.locator('[data-effort=auto]').getAttribute('aria-pressed'), 'true');
+});
+test('advertised host actions send the selected file and context, and clipboard exports include the run', async t => {
+  const { page, panel, live } = await openMonitor(t, browser, {
+    experimental: { [fileMethod]: {} }, updateModelContext: { text: {} },
+  });
+  await page.evaluate(() => { window.fileResult = { isError: false, tabId: 'fixture' }; });
+  await panel.locator('.rail-content .file-chip').click();
+  await panel.locator('#btn-attach').click();
+  await page.waitForFunction(() => window.requests.some(req => req.method === 'ui/update-model-context'));
+  const calls = await page.evaluate(() => window.requests);
+  assert.deepEqual(calls.find(req => req.method === fileMethod).params,
+    { tabType: 'fileView', uri: 'file:///E:/QA%20project/src/first%20file%231.ts' });
+  assert.equal(await panel.evaluate(() => window.copied), undefined);
+  const context = calls.find(req => req.method === 'ui/update-model-context').params.content[0].text;
+  for (const field of [live.runId, 'running', filePath]) assert.ok(context.includes(field), field);
+
+  await panel.getByRole('button', { name: '复制命令', exact: true }).click();
+  assert.equal(await panel.evaluate(() => window.copied), command);
+  await panel.getByRole('button', { name: '复制输出', exact: true }).click();
+  assert.equal(await panel.evaluate(() => window.copied), output + '\nProgress 1');
+  await panel.locator('#btn-export').click();
+  const report = await panel.evaluate(() => window.copied);
+  for (const field of [live.title, live.prompt, command, 'Progress 1', filePath]) assert.ok(report.includes(field), field);
+  // A falsy number would take the success branch without SDK result validation.
+  await page.evaluate(() => { window.fileResult = { isError: 0 }; });
+  await panel.locator('.rail-content .file-chip').click();
+  await panel.waitForFunction(file => window.copied === file, filePath);
+});
+
+test('unsupported hosts offer file-path copy and hide conversation attachment', async t => {
+  const { page, panel } = await openMonitor(t, browser);
+  assert.ok(!await panel.locator('#btn-attach').isVisible());
+  await panel.locator('.rail-content .file-chip').click();
+  assert.equal(await panel.evaluate(() => window.copied), filePath);
+  const methods = await page.evaluate(() => window.requests.map(req => req.method));
+  assert.ok(!methods.includes(fileMethod));
+  assert.ok(!methods.includes('ui/update-model-context'));
+});
+
+test('a resumed thread hydrates both turns, keeps command outputs lazy, and exports the whole dialogue', async t => {
+  const { panel, first, live } = await openMonitor(t, browser, {}, { multi: true });
+  const turns = panel.locator('.dialogue-turn');
+  const older = turns.nth(0);
+  const newer = turns.nth(1);
+  await older.locator('.prompt-body').filter({ hasText: 'Requirement 6' }).waitFor();
+  assert.deepEqual(await turns.evaluateAll(nodes => nodes.map(n => n.dataset.runId)), [first.runId, live.runId]);
+  assert.match(await older.locator('.prompt-bubble').textContent(), /Gemini → GPT/);
+  assert.match(await newer.locator('.prompt-bubble').textContent(), /第 2 轮/);
+  assert.equal(await older.locator('.prompt-body').textContent(), first.prompt.split('\n').slice(0, 6).join('\n'));
+  await older.getByRole('button', { name: /展开完整提示词.*10 行/ }).click();
+  assert.equal(await older.locator('.prompt-body').textContent(), first.prompt);
+  await newer.getByRole('button', { name: '复制指令' }).click();
+  assert.equal(await panel.evaluate(() => window.copied), live.prompt);
+  assert.equal(await newer.locator('.rail-toggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(await older.locator('.rail-toggle').getAttribute('aria-expanded'), 'false');
+  assert.equal(await older.locator('pre.cmd-output').count(), 0);
+  await older.locator('.rail-toggle').click();
+  assert.equal(await older.locator('pre.cmd-output').count(), 0);
+  await older.getByRole('button', { name: /node --version/ }).click();
+  assert.equal(await older.locator('pre.cmd-output').textContent(), 'Round-one command output');
+  await older.locator('.rail-toggle').click();
+  assert.equal(await older.locator('pre.cmd-output').count(), 0);
+  assert.equal(await older.locator('.reply-body strong').textContent(), 'Round one');
+  await older.getByRole('button', { name: '复制代码' }).click();
+  assert.equal((await panel.evaluate(() => window.copied)).trim(), 'const success = true;');
+  await newer.getByRole('button', { name: '导出 Markdown' }).click();
+  const report = await panel.evaluate(() => window.copied);
+  for (const fragment of [first.prompt, live.prompt, 'Round-one command output', 'Progress 1']) assert.ok(report.includes(fragment), fragment);
+  assert.ok(report.indexOf(first.prompt) < report.indexOf(live.prompt));
+});
+
+async function changeVisibility(panel, state) {
+  await panel.evaluate(value => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value });
+    Object.defineProperty(document, 'hidden', { configurable: true, value: value === 'hidden' });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, state);
+}
+
+test('a pane opened hidden requests its first snapshot on reveal', async t => {
+  const { page, panel, live } = await openMonitor(t, browser, {}, { initiallyHidden: true });
+  assert.equal(await page.evaluate(() => window.requests.some(r => r.params?.name === 'app_get_state')), false);
+  await changeVisibility(panel, 'visible');
+  await panel.locator('#run-title').filter({ hasText: live.title }).waitFor();
+  assert.equal(await page.evaluate(() => window.requests.find(r => r.params?.name === 'app_get_state').params.arguments.wait_ms), 0);
+});
+
+test('a stop acknowledged while hidden refreshes the terminal turn on reveal', async t => {
+  const { page, panel } = await openMonitor(t, browser);
+  await page.evaluate(() => {
+    const reply = window.reply;
+    window.reply = (id, result) => {
+      if (result?.structuredContent?.killed) window.releaseStop = () => reply(id, result);
+      else reply(id, result);
+    };
+  });
+  await panel.locator('#btn-kill').click();
+  await page.waitForFunction(() => typeof window.releaseStop === 'function');
+  await changeVisibility(panel, 'hidden');
+  await page.evaluate(() => window.releaseStop());
+  await panel.waitForFunction(() => document.querySelector('#btn-kill').textContent === '中止');
+  await changeVisibility(panel, 'visible');
+  await panel.locator('#status-dot.killed').waitFor();
+  assert.equal(await panel.locator('#btn-kill').isVisible(), false);
+});
+
+test('a hidden pane ignores pending telemetry and refreshes immediately when visible', async t => {
+  const { page, panel, live, nextPoll, deliver, call, updateCommand } = await openMonitor(t, browser);
+  const pending = await nextPoll();
+  const count = () => page.evaluate(() => window.requests.filter(r => r.params?.name === 'app_get_state').length);
+  await changeVisibility(panel, 'hidden');
+  const before = await count();
+  updateCommand(2);
+  await deliver(pending, await call(pending.params));
+  await panel.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await count(), before);
+  assert.doesNotMatch(await panel.locator('.cmd-output').textContent(), /Progress 2/);
+  await changeVisibility(panel, 'visible');
+  await panel.locator('.cmd-output').filter({ hasText: 'Progress 2' }).waitFor();
+  const resumed = await page.evaluate(offset => window.requests.filter(r => r.params?.name === 'app_get_state').slice(offset), before);
+  assert.equal(resumed[0].params.arguments.wait_ms, 0);
+  assert.equal(resumed[0].params.arguments.selected_run_id, live.runId);
+});
+
+for (const theme of ['light', 'dark']) {
+  test(`demo search, filters and command controls fit pane and global widths in ${theme} mode`, async t => {
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    const demo = pathToFileURL(path.resolve(__dirname, '../../dist/ui.html'));
+    demo.search = 'demo=1&theme=' + theme;
+    await page.goto(demo.href);
+    await page.locator('#timeline article').first().waitFor();
+    assert.equal(await page.locator('html').getAttribute('data-theme'), theme);
+    for (const width of [360, 520, 780, 1024]) {
+      await page.setViewportSize({ width, height: 800 });
+      assert.equal(await page.locator('#sidebar').isVisible(), width >= 780);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+      const outside = await page.evaluate(() => Array.from(document.body.querySelectorAll('*')).some(el => {
+        const { left, right, width } = el.getBoundingClientRect();
+        return width && (left < -1 || right > innerWidth + 1);
+      }));
+      assert.equal(outside, false, 'Content exceeded the ' + width + 'px viewport');
+      assert.equal(await page.locator('#active-runs-strip .active-run:visible').count(), 2);
+      const workspace = page.locator('.workspace-filter:visible');
+      const options = await workspace.locator('option').evaluateAll(items => items.map(item => ({ label: item.label, value: item.value })));
+      for (const name of ['全部工作区', 'codex-bridge', 'roadshow-ppt', 'robot-sim']) {
+        assert.ok(options.some(o => o.label.includes(name)), name);
+      }
+      await workspace.selectOption(options.find(o => o.label.includes('roadshow-ppt')).value);
+      if (width >= 780) {
+        const group = page.locator('details.workspace-group:visible');
+        assert.equal(await group.count(), 1);
+        assert.match(await group.locator('summary').textContent(), /roadshow-ppt/);
+        const open = await group.evaluate(el => el.open);
+        await group.locator('summary').click();
+        assert.equal(await group.evaluate(el => el.open), !open);
+      } else {
+        assert.ok((await page.locator('#run-select optgroup').evaluateAll(items => items.map(item => item.label)))
+          .some(label => label.includes('roadshow-ppt')));
+      }
+      assert.equal(await page.locator('#active-runs-strip .active-run:visible').count(), 2);
+      await workspace.selectOption(options.find(o => o.label.includes('全部工作区')).value);
+      await page.locator('#active-runs-strip .active-run').filter({ hasText: 'codex-bridge' }).click();
+      await page.locator('#settings-trigger').click();
+      await page.locator('#settings-model').selectOption('gpt-6.2-astra');
+      await page.locator('[data-effort=ultra]').click();
+      await page.locator('[data-policy=default]').click();
+      assert.match(await page.locator('#settings-preview').textContent(), /gpt-6.2-astra · ultra/);
+      assert.equal(await page.evaluate(() => [...document.querySelectorAll('#settings-panel *, .topbar *')].some(el => {
+        const r = el.getBoundingClientRect();
+        return r.width && (r.left < -1 || r.right > innerWidth + 1);
+      })), false, 'Settings overflow at ' + width);
+      await page.locator('#settings-trigger').click();
+      assert.match(await page.locator('#settings-trigger').textContent(), /gpt-6.2-astra \/ ultra/);
+    }
+    await page.keyboard.press('/');
+    const input = page.locator('#search-input');
+    assert.ok(await input.evaluate(el => el === document.activeElement));
+    await input.fill('npm test');
+    assert.equal(await page.locator('#timeline article:visible').count(), 1);
+    await page.keyboard.press('Escape');
+    await page.locator('[data-filter=file]').click();
+    assert.equal(await page.locator('#timeline article:visible').count(), 1);
+    await page.locator('[data-filter=all]').click();
+    await page.getByRole('button', { name: '全部展开' }).click();
+    assert.equal(await page.locator('.cmd-detail:visible').count(), 3);
+    assert.equal(await page.locator('#timeline details:not([open])').count(), 0);
+    await page.getByRole('button', { name: '全部收起' }).click();
+    assert.equal(await page.locator('.cmd-detail:visible').count(), 0);
+    assert.equal(await page.locator('pre.cmd-output').count(), 0);
+  });
+}

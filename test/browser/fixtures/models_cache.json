@@ -1,0 +1,6 @@
+{
+  "models": [
+    { "slug": "fixture-mini", "display_name": "Fixture Mini", "supported_reasoning_levels": [{ "effort": "medium" }, { "effort": "high" }] },
+    { "slug": "fixture-full", "display_name": "Fixture Full", "supported_reasoning_levels": [{ "effort": "high" }, { "effort": "ultra" }] }
+  ]
+}

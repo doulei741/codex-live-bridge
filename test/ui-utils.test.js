@@ -1,0 +1,189 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { escapeHtml, renderMarkdown, prettifyCommand, formatItemDuration, fileUri, eventFilters,
+  exportMarkdown, modelContext, updateOutputText, trimExpiredRows } = require('../ui/ui-utils.js');
+const { PollLoop } = require('../ui/poll-loop.js');
+
+test('command previews unwrap only recognized PowerShell/cmd invocations and preserve arguments', () => {
+  const cases = [
+    ['"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command \'Get-ChildItem . -Recurse\'', 'Get-ChildItem . -Recurse'],
+    ['powershell.exe -NoProfile -Command "npm test"', 'npm test'],
+    ['pwsh -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -c \'echo \'\'ok\'\'\'', "echo 'ok'"],
+    ['C:\\Windows\\System32\\cmd.exe /D /S /C "npm run build"', 'npm run build'],
+    ['CMD /c dir && echo ok', 'dir && echo ok'],
+    ['cmd /c "two words.exe" "two args"', '"two words.exe" "two args"'],
+    ['pwsh -Command "two\nlines"', 'two\nlines'],
+    ['cmd /k dir', 'cmd /k dir'],
+    ['pwsh -File C:\\work\\test.ps1', 'pwsh -File C:\\work\\test.ps1'],
+    ['echo powershell.exe -Command test', 'echo powershell.exe -Command test'],
+    ['my-pwsh.exe -Command test', 'my-pwsh.exe -Command test'],
+    [null, ''],
+  ];
+  for (const [raw, expected] of cases) assert.equal(prettifyCommand(raw), expected, String(raw));
+});
+
+test('Markdown escapes source before formatting and uses inert language labels and code', () => {
+  assert.equal(escapeHtml('&<>"\''), '&amp;&lt;&gt;&quot;&#39;');
+  const fence = String.fromCharCode(96).repeat(3);
+  const text = ['# <b>title</b>', '**hello** ' + String.fromCharCode(96) + '**literal**' + String.fromCharCode(96),
+    '- <script>0</script>', '- &lt;x&gt;', '1. one', '2. two', '',
+    fence + '"><img/src=x/onerror=1>', '<script>**literal**</script>', fence].join('\n');
+  const html = renderMarkdown(text);
+  assert.match(html, /<h1>&lt;b&gt;title&lt;\/b&gt;<\/h1>/);
+  assert.match(html, /<strong>hello<\/strong> <code>\*\*literal\*\*<\/code>/);
+  assert.match(html, /<ul><li>&lt;script&gt;0&lt;\/script&gt;<\/li><li>&amp;lt;x&amp;gt;<\/li><\/ul>/);
+  assert.match(html, /<ol><li>one<\/li><li>two<\/li><\/ol>/);
+  assert.match(html, /&quot;&gt;&lt;img\/src=x\/onerror=1&gt;/);
+  assert.match(html, /<code>&lt;script&gt;\*\*literal\*\*&lt;\/script&gt;<\/code>/);
+  assert.match(html, /<button[^>]+data-copy-code/);
+  assert.doesNotMatch(html, /<script|<img/i);
+  assert.equal(renderMarkdown(null), '');
+});
+
+test('fences accept CRLF, preserve inner backticks, and close safely at EOF', () => {
+  const html = renderMarkdown('~~~~js\r\n**literal**\r\n~~~\r\n');
+  assert.match(html, /<code>\*\*literal\*\*\n~~~\n<\/code><\/pre><\/div>$/);
+});
+
+test('incremental output edits preserve the unchanged prefix, suffix and DOM text node', () => {
+  const calls = [];
+  const node = {
+    data: 'selected sentinel\nprogress 100%\nfixed tail',
+    appendData(s) { calls.push(['append', s]); this.data += s; },
+    replaceData(start, count, text) {
+      calls.push([start, count, text]);
+      this.data = this.data.slice(0, start) + text + this.data.slice(start + count);
+    },
+  };
+  const idx = node.data.indexOf('100%');
+  updateOutputText(node, node.data.replace('100%', '99%'));
+  assert.deepEqual(calls, [[idx, 3, '99']]);
+  updateOutputText(node, node.data + ' appended');
+  updateOutputText(node, node.data);
+  assert.deepEqual(calls, [[idx, 3, '99'], ['append', ' appended']]);
+  updateOutputText(node, '');
+  assert.equal(node.data, '');
+});
+
+test('retention removes only expired latest events and preserves updated items at the boundary', () => {
+  const updated = { key:'original command' };
+  const latest = new Map([[1, updated], [2, 'old message'], [3, 'recent command']]);
+  latest.delete(1);
+  latest.set(4, updated);
+  const removed = [];
+  trimExpiredRows(latest, 0, row => removed.push(row));
+  trimExpiredRows(latest, 3, row => removed.push(row));
+  assert.deepEqual(removed, ['old message']);
+  assert.deepEqual([...latest.keys()], [3, 4]);
+  assert.equal(latest.get(4), updated);
+});
+
+test('fileView URIs encode path segments across relative, drive, POSIX, and UNC paths', () => {
+  assert.equal(fileUri('C:\\proj\\', 'a #?.js'), 'file:///C:/proj/a%20%23%3F.js');
+  assert.equal(fileUri('/ignored', 'D:\\目录\\a%'), 'file:///D:/%E7%9B%AE%E5%BD%95/a%25');
+  assert.equal(fileUri('', '/tmp/#x'), 'file:///tmp/%23x');
+  assert.equal(fileUri('', '\\\\server\\share\\x y'), 'file://server/share/x%20y');
+});
+
+test('error filter overlaps command, tool and message categories and recognizes terminal failures', () => {
+  const tags = (kind, data, status = 'completed') => eventFilters({kind, data, status});
+  assert.deepEqual(tags('command', {exitCode:1}), ['all','command','error']);
+  assert.deepEqual(tags('command', {exitCode:0}), ['all','command']);
+  assert.deepEqual(tags('tool_call', {error:'oops'}), ['all','command','error']);
+  assert.deepEqual(tags('agent_message', {}, 'failed'), ['all','message','error']);
+  assert.deepEqual(tags('file_change', {}), ['all','file']);
+  assert.deepEqual(tags('system_log', {level:'error'}), ['all','error']);
+  assert.deepEqual(tags('run_finished', {status:'timed_out'}), ['all','error']);
+});
+
+test('export reports raw shell and separates prompt, output fences, files, final answer and cache telemetry', () => {
+  const raw = 'pwsh -Command "npm test"';
+  const marker = String.fromCharCode(96).repeat(3);
+  const run = { title:'Fix', runId:'R1', threadId:'T1', resumedFromThreadId:'T0', status:'failed', model:'model',
+    reasoningEffort:'ultra', mode:'exec', sandbox:'workspace-write', cwd:'/w', durationMs:1400,
+    prompt:'Please ' + marker + ' test', error:'retry needed', filesChanged:[{path:'a.js',kind:'add'}],
+    finalOutput:'## Done', usage:{input_tokens:43360, cached_input_tokens:36864, output_tokens:612, reasoning_output_tokens:1200} };
+  const report = exportMarkdown(run, [{kind:'command', status:'completed', durationMs:1400, data:{command:raw, output:'hello', exitCode:0}}]);
+  for (const part of ['# Fix', 'R1', 'T0', 'T1', '43.4k in (85% cached) · 612 out · 1.2k reasoning',
+    marker + marker[0] + '\nPlease ' + marker + ' test', raw, 'exit 0 · 1.4s', 'hello', 'add · a.js', 'retry needed', '## Done']) {
+    assert.ok(report.includes(part), part);
+  }
+  assert.equal(formatItemDuration(null), '');
+  assert.equal(formatItemDuration(0), '0s');
+  const context = modelContext({...run, finalOutput:'✓'.repeat(5000)});
+  assert.ok(context.includes('R1 · failed') && context.includes('add a.js') && context.includes('retry needed'));
+  assert.ok(context.length < 4800 && !context.includes(raw));
+});
+
+function pollFixture(t) {
+  const reads = [];
+  const received = [];
+  const errors = [];
+  const loop = new PollLoop({
+    read(wait, signal) {
+      return new Promise((resolve, reject) => reads.push({ wait, signal, resolve, reject }));
+    },
+    apply: page => received.push(page),
+    active: () => true,
+    onError: e => errors.push(e),
+  });
+  t.after(() => loop.stop());
+  return {reads, received, errors, loop};
+}
+
+test('manual switches/kill invalidate held requests even when the transport ignores abort', async t => {
+  const {reads, received, errors, loop} = pollFixture(t);
+  const stale = loop.start();
+  const newer = loop.start();
+  assert.ok(reads[0].signal.aborted);
+  assert.equal(reads[1].wait, 0);
+  reads[1].resolve({ id:'new' });
+  await newer;
+  reads[0].resolve({ id:'old' });
+  await stale;
+  assert.deepEqual(received, [{id:'new'}]);
+  const afterSwitch = loop.start();
+  const request = reads.at(-1);
+  loop.stop(); // Kill dispatched before the current page returned.
+  assert.ok(request.signal.aborted);
+  request.reject(new Error('late failure'));
+  await afterSwitch;
+  assert.deepEqual(errors, []);
+  assert.equal(received.length, 1);
+});
+
+test('initial/drain reads are instant; an active run then enters a held 2s poll', async t => {
+  const waits = [];
+  let release;
+  const held = new Promise(resolve => { release = resolve; });
+  const loop = new PollLoop({
+    read: async wait => {
+      waits.push(wait);
+      if (wait === 2000) { release(); return new Promise(() => {}); }
+      return {hasMore: waits.length === 1};
+    },
+    apply() {}, onError: assert.fail, active: () => true,
+  });
+  t.after(() => loop.stop());
+  await loop.start();
+  await held;
+  assert.deepEqual(waits, [0, 0, 2000]);
+});
+
+test('idle state backs off and a switched selection interrupts the delay immediately', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const waits = [];
+  const loop = new PollLoop({read: async wait => { waits.push(wait); return {}; },
+    apply() {}, onError:assert.fail, active:() => false, idleMs:3000});
+  t.after(() => loop.stop());
+  await loop.start();
+  t.mock.timers.tick(2999);
+  assert.deepEqual(waits, [0]);
+  await loop.start();
+  t.mock.timers.tick(1);
+  assert.deepEqual(waits, [0,0]);
+  t.mock.timers.tick(2999);
+  assert.deepEqual(waits, [0,0,0]);
+});

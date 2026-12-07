@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "live": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/src/mcp-server.js",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ]
+    }
+  }
+}

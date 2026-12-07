@@ -1,0 +1,12 @@
+{
+  "name": "codex-bridge",
+  "displayName": "Codex Live Bridge",
+  "version": "2.0.0",
+  "description": "Live side-pane monitor and MCP bridge for Gemini-to-Codex CLI task delegation: streams prompts, reasoning, shell commands, diffs, and one-click kill in real time.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open Codex Live side pane to inspect recent Codex runs",
+    "Delegate a read-only edge-case code review of this repo to Codex",
+    "Delegate unit test implementation to Codex and watch its progress live"
+  ]
+}

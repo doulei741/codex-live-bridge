@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Codex Live</title>
+    <style>/*__INLINE_CSS__*/</style>
+  </head>
+  <body>
+    <div id="root" class="shell">
+      <aside id="sidebar" class="sidebar" aria-label="对话导航">
+        <div class="sidebar-header">
+          <div class="sidebar-brand">
+            <span class="brand-mark" aria-hidden="true">&gt;_</span>
+            <span class="sidebar-title">Codex Bridge</span>
+          </div>
+          <button id="btn-clear-sidebar" class="ghost-btn" type="button" title="清除已结束任务">清空历史</button>
+        </div>
+        <label class="workspace-picker"><span>工作区</span><select class="workspace-filter" aria-label="选择工作区"></select></label>
+        <div id="sidebar-list" class="sidebar-list"></div>
+      </aside>
+
+      <main class="stage">
+        <header class="topbar">
+          <div class="topbar-row">
+            <div class="title-group">
+              <span id="status-dot" class="status-dot idle" aria-hidden="true"></span>
+              <h1 id="run-title" class="run-title">等待 Gemini 派发任务</h1>
+            </div>
+            <div class="topbar-actions">
+              <button id="settings-trigger" class="settings-trigger" type="button" aria-expanded="false" aria-controls="settings-panel" title="模型与思考强度设置">模型设置</button>
+              <span id="run-timer" class="timer" aria-label="Elapsed time">00:00</span>
+              <button id="btn-kill" class="danger-btn hidden" type="button" title="中止当前 Codex 进程">
+                中止
+              </button>
+            </div>
+          </div>
+
+          <div class="controls-row">
+            <div class="run-select-wrap">
+              <select class="workspace-filter" aria-label="选择工作区"></select>
+              <select id="run-select" class="run-select" aria-label="切换对话"></select>
+              <button id="btn-clear-compact" class="icon-btn" type="button" title="清空已结束的历史记录">
+                清空
+              </button>
+            </div>
+          </div>
+
+
+        </header>
+
+        <section id="settings-panel" class="settings-panel" aria-label="派发设置" hidden>
+          <div class="settings-line">
+            <label for="settings-model">模型</label>
+            <select id="settings-model" class="run-select"></select>
+          </div>
+          <div class="settings-line" role="group" aria-labelledby="effort-label">
+            <span id="effort-label">思考强度</span>
+            <div id="settings-efforts" class="segments"></div>
+          </div>
+          <div class="settings-line" role="group" aria-labelledby="policy-label">
+            <span id="policy-label">生效策略</span>
+            <div id="settings-policies" class="segments"></div>
+          </div>
+          <p id="settings-preview"></p>
+          <div class="settings-footer">
+            <span id="settings-status" role="status"></span>
+            <button id="settings-reset" type="button" class="micro-btn">恢复自动</button>
+          </div>
+        </section>
+        <section id="active-runs-strip" class="active-runs-strip" aria-labelledby="active-runs-label" hidden>
+          <h2 id="active-runs-label"></h2>
+          <div id="active-runs-list" class="active-runs-list"></div>
+        </section>
+
+        <section id="timeline-controls" class="timeline-controls" hidden aria-label="时间线工具">
+          <div class="filter-group" role="group" aria-label="事件筛选">
+            <button class="filter-pill active" data-filter="all" data-label="全部" type="button">全部 0</button>
+            <button class="filter-pill" data-filter="command" data-label="命令" type="button">命令 0</button>
+            <button class="filter-pill" data-filter="message" data-label="对话" type="button">对话 0</button>
+            <button class="filter-pill" data-filter="file" data-label="改动" type="button">改动 0</button>
+            <button class="filter-pill" data-filter="error" data-label="错误" type="button">错误 0</button>
+          </div>
+          <div class="timeline-actions">
+            <button id="btn-search" class="micro-btn" aria-expanded="false" aria-controls="search-input" aria-keyshortcuts="/" type="button">搜索 /</button>
+            <button id="btn-expand-all" class="micro-btn" type="button" disabled>全部展开</button>
+          </div>
+          <input id="search-input" type="search" aria-label="搜索步骤和输出" placeholder="搜索步骤和输出" hidden />
+        </section>
+        <section id="stream-viewport" class="stream-viewport" aria-label="Gemini 与 GPT 的对话">
+          <div id="empty-state" class="empty-state">
+            <div class="empty-icon" aria-hidden="true">&gt;_</div>
+            <h2 class="empty-heading">等待第一轮对话</h2>
+            <p class="empty-desc">
+              在 Antigravity 对话中请 Gemini 调用 <code>codex_start</code>。每一轮指令、执行过程和 GPT 回复都会出现在这里。
+            </p>
+          </div>
+          <div id="timeline" class="timeline"></div>
+          <p id="timeline-hint" class="timeline-hint" hidden></p>
+        </section>
+
+        <div id="active-bar" class="active-bar" hidden>
+          <span id="active-step"></span>
+          <button id="btn-jump-live" class="micro-btn" type="button">回到底部 ↓</button>
+        </div>
+
+        <footer class="statusbar">
+          <span id="conn-state" class="conn-state">连接中…</span>
+          <span id="stats-summary" class="stats-summary"></span>
+        </footer>
+      </main>
+    </div>
+    <script>/*__INLINE_JS__*/</script>
+  </body>
+</html>
