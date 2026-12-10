@@ -93,6 +93,20 @@ function formatItemDuration(ms) {
 
 const { formatUsage } = require('../src/usage.js');
 
+function speedLabel(tier) {
+  switch (tier) {
+    case 'auto': return '自动';
+    case 'default': return '标准';
+    case 'priority': return '快速';
+    case 'ultrafast': return '超快';
+    default: return '速度未记录';
+  }
+}
+
+function formatRunConfig({ model, reasoningEffort, serviceTier }) {
+  return [model || '模型未记录', reasoningEffort || '强度未记录', speedLabel(serviceTier)].join(' · ');
+}
+
 // Output snapshots may rewrite just a progress counter or a carriage-return line.
 // Keeping both common ends intact preserves DOM Range endpoints in those regions.
 function updateOutputText(node, output) {
@@ -152,7 +166,9 @@ function exportMarkdown(run, events, level = 1, title = run.title) {
   const heading = '#'.repeat(level);
   const section = heading + '# ';
   const lines = [heading + ' ' + title, '', '- Run: ' + run.runId, '- Status: ' + run.status,
-    '- Model: ' + run.model + ' · ' + run.reasoningEffort, '- Mode: ' + run.mode + ' · ' + run.sandbox,
+    '- Model: ' + (run.model || '未记录'), '- Effort: ' + (run.reasoningEffort || '未记录'),
+    '- Speed / 速度: ' + (run.serviceTier ? run.serviceTier + '（' + speedLabel(run.serviceTier) + '）' : '未记录'),
+    '- Mode: ' + run.mode + ' · ' + run.sandbox,
     '- Workspace: ' + run.cwd, '- Duration: ' + formatItemDuration(run.durationMs)];
   if (run.threadId) lines.push('- Thread: ' + run.threadId);
   if (run.resumedFromThreadId) lines.push('- Resumed from: ' + run.resumedFromThreadId);
@@ -183,10 +199,10 @@ function buildThreadReport(turns) {
 function modelContext(run) {
   const files = (run.filesChanged || []).map(f => f.kind + ' ' + f.path).join('\n');
   const clip = (s, n) => s && s.length > n ? s.slice(0, n - 1) + '…' : s;
-  return ['Codex · ' + clip(run.title, 160), run.runId + ' · ' + run.status,
+  return ['Codex · ' + clip(run.title, 160), run.runId + ' · ' + run.status, formatRunConfig(run),
     files && 'Files:\n' + clip(files, 1200), run.error && 'Error:\n' + clip(run.error, 1000),
     clip(run.finalOutput || run.stderr, 2200)].filter(Boolean).join('\n\n');
 }
 
-module.exports = { escapeHtml, renderMarkdown, prettifyCommand, formatItemDuration, formatUsage,
+module.exports = { escapeHtml, renderMarkdown, prettifyCommand, formatItemDuration, formatUsage, speedLabel, formatRunConfig,
   fileUri, toFileUri: fileUri, eventFilters, exportMarkdown, buildThreadReport, modelContext, updateOutputText, trimExpiredRows };

@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { StringDecoder } = require('node:string_decoder');
 const { parseCodexLine, systemLog, truncateText, TEXT_LIMIT } = require('./event-parser');
-const { EFFORTS, fileStamp, readAvailableModels } = require('./settings-store');
+const { EFFORTS, SERVICE_TIERS, normalizeServiceTier, fileStamp, readAvailableModels } = require('./settings-store');
 
 const activeRuns = new Map();
 
@@ -62,8 +62,24 @@ function clampReasoningEffort(effort, fallback = 'medium') {
   return EFFORTS.includes(effort) ? effort : fallback;
 }
 
+function selectedTier(value) {
+  return value === 'auto' ? undefined : normalizeServiceTier(value);
+}
+
+// A sparse effort catalog may require the lowest supported effort. For speed
+// the selected tier is always an upper bound, even without a plugin cap.
+function alignToModel(choice, supported, levels, ceiling) {
+  if (!supported?.length || supported.includes(choice)) return choice;
+  const eligible = levels.filter(level => supported.includes(level));
+  const below = eligible.filter(level => levels.indexOf(level) <= levels.indexOf(choice)).at(-1);
+  if (below) return below;
+  const lowest = eligible[0];
+  if (ceiling && lowest && levels.indexOf(lowest) > levels.indexOf(ceiling)) return null;
+  return lowest || choice;
+}
+
 function resolveExecutionConfig({
-  requestedModel, requestedEffort, mode = 'exec', env = process.env,
+  requestedModel, requestedEffort, requestedServiceTier, mode = 'exec', env = process.env,
   settings = {}, localConfig = {}, availableModels = [],
 } = {}) {
   const explicitModel = requestedModel?.trim();
@@ -71,6 +87,9 @@ function resolveExecutionConfig({
   const envEffort = clampReasoningEffort(env.max_effort, null);
   const pluginModel = settings.model !== 'auto' && settings.model;
   const pluginEffort = clampReasoningEffort(settings.reasoningEffort, null);
+  const explicitTier = selectedTier(requestedServiceTier);
+  const pluginTier = selectedTier(settings.serviceTier);
+  const localTier = selectedTier(localConfig.serviceTier);
   const policy = settings.policyMode || 'enforce';
 
   let model = localConfig.model || 'gpt-6.2-sol';
@@ -95,27 +114,40 @@ function resolveExecutionConfig({
       effortSource = 'plugin_cap';
     }
   }
+  let serviceTier = explicitTier || localTier || 'default';
+  let serviceTierSource = explicitTier ? 'explicit' : localTier ? 'local_config' : 'builtin';
+  if (pluginTier) {
+    if (policy === 'enforce' || (policy === 'default' && !explicitTier)) {
+      serviceTier = pluginTier;
+      serviceTierSource = policy === 'enforce' ? 'plugin_enforce' : 'plugin_default';
+    } else if (policy === 'cap' && SERVICE_TIERS.indexOf(serviceTier) > SERVICE_TIERS.indexOf(pluginTier)) {
+      serviceTier = pluginTier;
+      serviceTierSource = 'plugin_cap';
+    }
+  }
   const configSource = {
-    modelSource, effortSource,
+    modelSource, effortSource, serviceTierSource,
     ...(requestedModel !== undefined && { requestedModel }),
     ...(requestedEffort !== undefined && { requestedEffort }),
+    ...(requestedServiceTier !== undefined && { requestedServiceTier }),
   };
-  const supported = availableModels.find(entry => entry.slug === model)?.efforts;
-  if (supported?.length && !supported.includes(reasoningEffort)) {
-    const eligible = EFFORTS.slice(0, EFFORTS.indexOf(reasoningEffort) + 1);
-    const steppedDown = eligible.filter(effort => supported.includes(effort)).at(-1);
-    const lowest = EFFORTS.find(effort => supported.includes(effort));
-    if (!steppedDown && policy === 'cap' && pluginEffort && EFFORTS.indexOf(lowest) > EFFORTS.indexOf(pluginEffort)) {
-      return { model, reasoningEffort, configSource, configError: `${model} has no supported reasoning effort at or below ${pluginEffort}` };
-    }
-    configSource.capabilityClampedFrom = reasoningEffort;
-    reasoningEffort = steppedDown || lowest || reasoningEffort;
+  const catalogModel = availableModels.find(entry => entry.slug === model);
+  const effort = alignToModel(reasoningEffort, catalogModel?.efforts, EFFORTS, policy === 'cap' && pluginEffort);
+  const tier = alignToModel(serviceTier, catalogModel?.serviceTiers, SERVICE_TIERS, serviceTier);
+  if (effort && effort !== reasoningEffort) configSource.capabilityClampedFrom = reasoningEffort;
+  if (tier && tier !== serviceTier) configSource.serviceTierClampedFrom = serviceTier;
+  const result = { model, reasoningEffort: effort || reasoningEffort, serviceTier: tier || serviceTier, configSource };
+  if (!effort) {
+    result.configError = `${model} has no supported reasoning effort at or below ${pluginEffort}`;
+  } else if (!tier) {
+    result.configError = `${model} has no supported service tier at or below ${serviceTier}`;
+    result.configErrorCode = 'UNSUPPORTED_SERVICE_TIER';
   }
-  return { model, reasoningEffort, configSource };
+  return result;
 }
 
 // Ignore text inside arrays, inline tables and multiline strings. The first table
-// header ends the root table, even if a profile below it repeats both settings.
+// header ends the root table, even if a profile below it repeats these settings.
 function* rootConfigLines(source) {
   let quote = '';
   let depth = 0;
@@ -158,7 +190,7 @@ function readLocalCodexConfig(codexHome = process.env.CODEX_HOME || path.join(os
   } catch {
     return config;
   }
-  const setting = /^\s*(["']?)(model|model_reasoning_effort)\1\s*=\s*("(?:\\.|[^"\\])*"|'[^']*')\s*(?:#.*)?$/;
+  const setting = /^\s*(["']?)(model|model_reasoning_effort|service_tier)\1\s*=\s*("(?:\\.|[^"\\])*"|'[^']*')\s*(?:#.*)?$/;
   for (const line of rootConfigLines(source)) {
     const match = setting.exec(line);
     if (!match) continue;
@@ -172,6 +204,10 @@ function readLocalCodexConfig(codexHome = process.env.CODEX_HOME || path.join(os
       if (key === 'model' && value.trim() && !/[\x00-\x1f\x7f]/.test(value)) config.model = value.trim();
       if (key === 'model_reasoning_effort' && clampReasoningEffort(value, null)) {
         config.reasoningEffort = clampReasoningEffort(value);
+      }
+      if (key === 'service_tier') {
+        const tier = normalizeServiceTier(value);
+        if (tier && tier !== 'auto') config.serviceTier = tier;
       }
     } catch {
       // A malformed scalar cannot supply a default for this field.
@@ -250,7 +286,7 @@ function deriveTitle(prompt, mode) {
 
 function startCodexRun({
   runStore, prompt, cwd = process.cwd(), title, mode = 'exec',
-  model, reasoningEffort, sandbox, resumeThreadId, conversationId, conversationTitle,
+  model, reasoningEffort, serviceTier, sandbox, resumeThreadId, conversationId, conversationTitle,
   ephemeral = false, skipGitRepoCheck = true, timeoutMs,
   spawnImpl = spawn, codexBinOverride, settings, localConfig, availableModels,
 }) {
@@ -260,17 +296,19 @@ function startCodexRun({
   }
   const resumedFromThreadId = resumeThreadId?.trim() || null;
   const resolved = resolveExecutionConfig({
-    requestedModel: model, requestedEffort: reasoningEffort, mode, settings,
+    requestedModel: model, requestedEffort: reasoningEffort, requestedServiceTier: serviceTier, mode, settings,
     localConfig: localConfig ?? readLocalCodexConfig(), availableModels: availableModels ?? readAvailableModels(),
   });
-  if (resolved.configError) throw Object.assign(new TypeError(resolved.configError), { code: 'UNSUPPORTED_EFFORT' });
-  ({ model, reasoningEffort } = resolved);
+  if (resolved.configError) {
+    throw Object.assign(new TypeError(resolved.configError), { code: resolved.configErrorCode || 'UNSUPPORTED_EFFORT' });
+  }
+  ({ model, reasoningEffort, serviceTier } = resolved);
   sandbox = mode === 'review' || sandbox === 'read-only' ? 'read-only' : 'workspace-write';
   timeoutMs = Number.isFinite(timeoutMs) ? Math.max(5_000, Math.min(1_800_000, timeoutMs)) : 600_000;
   cwd = path.resolve(cwd);
   const run = runStore.createRun({
     prompt, cwd, title: title?.trim() || deriveTitle(prompt, mode),
-    mode, model, reasoningEffort, configSource: resolved.configSource, sandbox, resumedFromThreadId,
+    mode, model, reasoningEffort, serviceTier, configSource: resolved.configSource, sandbox, resumedFromThreadId,
     conversationId, conversationTitle,
   });
   const { runId } = run;
@@ -335,7 +373,7 @@ function startCodexRun({
     const args = resumedFromThreadId ? ['exec', 'resume'] : ['exec'];
     args.push('--json', '--model', model);
     if (!resumedFromThreadId) args.push('--sandbox', sandbox, '-C', cwd);
-    args.push('-c', `model_reasoning_effort="${reasoningEffort}"`);
+    args.push('-c', `model_reasoning_effort="${reasoningEffort}"`, '-c', `service_tier="${serviceTier}"`);
     if (resumedFromThreadId) args.push('-c', `sandbox_mode="${sandbox}"`);
     args.push('-o', outFile);
     if (skipGitRepoCheck !== false) args.push('--skip-git-repo-check');

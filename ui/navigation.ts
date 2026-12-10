@@ -1,4 +1,5 @@
 import { groupThreads, groupWorkspaces } from './threads.js';
+import { formatRunConfig } from './ui-utils.js';
 import { button, element, setText, clockDuration } from './timeline';
 import type { RunSummary } from './turn';
 
@@ -48,7 +49,7 @@ export class Navigation {
     const visibleLive = visible.filter(t => t.active);
     const key = JSON.stringify([current?.id, this.workspace, this.threads.map(t => {
       const r = primary(t);
-      return [t.id, t.title, t.cwd, t.turns.length, r.runId, r.status, r.finishedAt, r.model, r.reasoningEffort, t.external];
+      return [t.id, t.title, t.cwd, t.turns.length, r.runId, r.status, r.finishedAt, r.model, r.reasoningEffort, r.serviceTier, t.external];
     })]);
     if (key !== this.sidebarKey) {
       this.sidebarKey = key;
@@ -113,7 +114,7 @@ export class Navigation {
         heading.append(element('span', 'active-workspace'), element('span', 'active-title'));
         const byline = element('span', 'active-byline');
         byline.append(element('span', 'turn-count'), element('span', 'source-badge', '外部 CLI'), element('span', 'active-preview'));
-        card.append(element('span', 'status-dot running'), heading, element('time', 'active-timer'), byline);
+        card.append(element('span', 'status-dot running'), heading, element('time', 'active-timer'), element('span', 'active-config'), byline);
         this.cards.set(thread.id, card);
       }
       if (this.active.children[i] !== card) this.active.insertBefore(card, this.active.children[i] || null);
@@ -121,10 +122,12 @@ export class Navigation {
       card.setAttribute('aria-pressed', String(thread.id === current?.id));
       setText(card.querySelector('.active-title')!, thread.title);
       setText(card.querySelector('.active-workspace')!, thread.workspaceName);
+      const config = formatRunConfig(r);
+      setText(card.querySelector('.active-config')!, config);
       setText(card.querySelector('.turn-count')!, thread.turns.length + ' 轮');
       setText(card.querySelector('.active-preview')!, r.activityPreview || '等待下一步');
       card.querySelector<HTMLElement>('.source-badge')!.hidden = r.source !== 'external';
-      card.title = thread.cwd + '\n' + thread.title + '\n' + (r.activityPreview || '');
+      card.title = [thread.cwd, thread.title, config, r.activityPreview].filter(Boolean).join('\n');
       const preview = this.sidebar.querySelector<HTMLElement>('[data-active-index="' + visibleLive.indexOf(thread) + '"]');
       if (preview) setText(preview, r.activityPreview || '等待下一步');
     });
@@ -133,7 +136,8 @@ export class Navigation {
 
   private choice(thread: Thread, parent: HTMLElement, options: HTMLOptGroupElement, pinned: boolean) {
     const run = primary(thread);
-    const opt = new Option(thread.title + ' · ' + thread.turns.length + ' 轮' + (pinned ? ' · ' + thread.workspaceName : ''), run.runId);
+    const config = formatRunConfig(run);
+    const opt = new Option(thread.title + ' · ' + thread.turns.length + ' 轮' + (pinned ? ' · ' + thread.workspaceName : '') + ' · ' + config, run.runId);
     options.append(opt);
     const row = button('', 'sidebar-item', () => this.selectRun(run.runId));
     row.setAttribute('aria-current', String(thread.id === this.selected?.id));
@@ -141,13 +145,15 @@ export class Navigation {
     top.append(element('span', 'status-dot ' + run.status), element('span', 'sidebar-item-title', thread.title),
       element('span', 'turn-count', thread.turns.length + ' 轮'));
     const meta = element('span', 'sidebar-item-sub');
-    meta.append(element('span', '', pinned ? thread.workspaceName : run.model + ' · ' + run.reasoningEffort));
+    if (pinned) meta.append(element('span', 'sidebar-workspace', thread.workspaceName));
+    else meta.append(element('span', 'sidebar-config', config));
     const timer = element('time', 'sidebar-time', clockDuration(run.durationMs));
     timer.title = new Date(run.startedAt).toLocaleString();
     if (run.status === 'running') this.clockNodes.push({node: timer, start: run.startedAt});
     meta.append(timer);
     row.append(top, meta);
     if (pinned) {
+      row.append(element('span', 'sidebar-config', config));
       const preview = element('span', 'sidebar-preview', run.activityPreview || '等待下一步');
       preview.dataset.activeIndex = String(this.visible.filter(t => t.active).indexOf(thread));
       row.append(preview);

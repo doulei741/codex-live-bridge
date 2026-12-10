@@ -96,12 +96,17 @@ test('concurrent CLI activity is selectable from both layouts, read-only, and ti
   const { page, panel, live, previous, store, nextPoll, deliver, call } = await openMonitor(t, browser);
   const pending = await nextPoll();
   const cli = { ...live, runId: 'ext-fixture', threadId: 'fixture', title: 'CLI audit', source: 'external',
+    model: 'fixture-full', reasoningEffort: 'ultra', serviceTier: 'ultrafast', configSource: null,
     cwd: '/work/payments', startedAt: live.startedAt - 20000, eventCount: 1 };
   store.upsertExternal(cli, [{ seq: 1, ts: cli.startedAt, kind: 'agent_message', data: { text: 'CLI reply' } }]);
   await deliver(pending, await call(pending.params));
   await panel.locator('#active-runs-label').filter({ hasText: '运行中 (2)' }).waitFor();
   const cards = panel.locator('#active-runs-strip .active-run');
   assert.equal(await cards.count(), 2);
+  assert.match(await cards.filter({ hasText: live.title }).locator('.active-config').innerText(), /fixture-mini · high · 快速/);
+  assert.match(await cards.filter({ hasText: 'CLI audit' }).locator('.active-config').innerText(), /fixture-full · ultra · 超快/);
+  assert.deepEqual(await panel.locator('.sidebar-item').filter({ hasText: 'CLI audit' }).locator('.sidebar-config').allInnerTexts(),
+    ['fixture-full · ultra · 超快', 'fixture-full · ultra · 超快']);
   const groups = panel.locator('details.workspace-group');
   assert.equal(await groups.count(), 2);
   assert.match((await groups.locator('summary').allTextContents()).join(' '), /QA project/);
@@ -109,6 +114,7 @@ test('concurrent CLI activity is selectable from both layouts, read-only, and ti
   await panel.locator('#run-title').filter({ hasText: 'CLI audit' }).waitFor();
   const cliCard = await cards.filter({ hasText: 'CLI audit' }).textContent();
   assert.ok(cliCard.includes('payments') && cliCard.includes('外部 CLI'));
+  assert.equal(await panel.locator('.speed-badge').innerText(), '超快');
   assert.equal(await panel.locator('#btn-kill').isDisabled(), true);
   assert.match(await panel.locator('#btn-kill').getAttribute('title'), /终端|只读/);
   await page.setViewportSize({ width: 360, height: 800 });
@@ -134,23 +140,38 @@ test('settings controls dispatch partial RPC updates and sync across a held poll
   await model.selectOption('fixture-mini');
   await trigger.filter({ hasText: 'fixture-mini' }).waitFor();
   assert.ok(await panel.locator('[data-effort=ultra]').isDisabled());
+  const tier = value => panel.locator(`#settings-tiers [data-tier="${value}"]`);
+  assert.deepEqual(await panel.locator('#settings-tiers button').allTextContents(), ['自动', '标准', '快速', '超快']);
+  assert.equal(await tier('ultrafast').isDisabled(), true);
   await panel.locator('[data-effort=high]').click();
-  await trigger.filter({ hasText: 'fixture-mini / high' }).waitFor();
+  await tier('priority').click();
+  await trigger.filter({ hasText: 'fixture-mini · high · 快速' }).waitFor();
+  assert.match(await panel.locator('#settings-preview').innerText(), /fixture-mini · high · 快速/);
   await panel.locator('[data-policy=cap]').click();
-  await trigger.filter({ hasText: '上限' }).waitFor();
+  await trigger.filter({ hasText: 'fixture-mini · medium · 标准' }).waitFor();
   await panel.locator('#settings-status').filter({ hasText: '已保存' }).waitFor();
   assert.deepEqual(await page.evaluate(() => window.requests.filter(r => r.params?.name === 'app_update_settings').map(r => r.params.arguments)),
-    [{ model: 'fixture-mini' }, { reasoning_effort: 'high' }, { policy_mode: 'cap' }]);
+    [{ model: 'fixture-mini' }, { reasoning_effort: 'high' }, { service_tier: 'priority' }, { policy_mode: 'cap' }]);
   await deliver(pending);
-  assert.match(await trigger.textContent(), /上限/);
+  assert.match(await trigger.textContent(), /fixture-mini · medium · 标准/);
   const fresh = await nextPoll();
   await call({ name: 'app_update_settings', arguments: { model: 'fixture-full', policy_mode: 'default' } });
   await deliver(fresh, await call(fresh.params));
   await panel.waitForFunction(() => document.querySelector('#settings-model').value === 'fixture-full');
   assert.ok(await panel.locator('[data-effort=ultra]').isEnabled());
+  assert.equal(await tier('ultrafast').isEnabled(), true);
+  assert.match(await tier('ultrafast').getAttribute('title'), /Fixture minimum latency/);
+  await tier('ultrafast').click();
+  await trigger.filter({ hasText: 'fixture-full · high · 超快' }).waitFor();
+  await model.selectOption('fixture-mini');
+  await trigger.filter({ hasText: 'fixture-mini · high · 快速' }).waitFor();
+  assert.equal(await tier('ultrafast').isDisabled(), true);
   await panel.locator('#settings-reset').click();
   await panel.waitForFunction(() => document.querySelector('#settings-model').value === 'auto');
   assert.equal(await panel.locator('[data-effort=auto]').getAttribute('aria-pressed'), 'true');
+  assert.equal(await tier('auto').getAttribute('aria-pressed'), 'true');
+  const reset = await page.evaluate(() => window.requests.filter(r => r.params?.name === 'app_update_settings').at(-1).params.arguments);
+  assert.deepEqual([reset.model, reset.reasoning_effort, reset.service_tier], ['auto', 'auto', 'auto']);
 });
 test('advertised host actions send the selected file and context, and clipboard exports include the run', async t => {
   const { page, panel, live } = await openMonitor(t, browser, {
@@ -174,6 +195,7 @@ test('advertised host actions send the selected file and context, and clipboard 
   await panel.locator('#btn-export').click();
   const report = await panel.evaluate(() => window.copied);
   for (const field of [live.title, live.prompt, command, 'Progress 1', filePath]) assert.ok(report.includes(field), field);
+  assert.match(report, /Speed \/ 速度[^\n]*快速/);
   // A falsy number would take the success branch without SDK result validation.
   await page.evaluate(() => { window.fileResult = { isError: 0 }; });
   await panel.locator('.rail-content .file-chip').click();
@@ -199,6 +221,11 @@ test('a resumed thread hydrates both turns, keeps command outputs lazy, and expo
   assert.deepEqual(await turns.evaluateAll(nodes => nodes.map(n => n.dataset.runId)), [first.runId, live.runId]);
   assert.match(await older.locator('.prompt-bubble').textContent(), /Gemini → GPT/);
   assert.match(await newer.locator('.prompt-bubble').textContent(), /第 2 轮/);
+  assert.match(await newer.locator('.model-line').innerText(), /fixture-mini/);
+  assert.match(await newer.locator('.model-line').innerText(), /high/);
+  assert.equal(await older.locator('.speed-badge').innerText(), '标准');
+  assert.equal(await newer.locator('.speed-badge').innerText(), '快速');
+  assert.equal(await newer.locator('.policy-badge').isVisible(), true);
   assert.equal(await older.locator('.prompt-body').textContent(), first.prompt.split('\n').slice(0, 6).join('\n'));
   await older.getByRole('button', { name: /展开完整提示词.*10 行/ }).click();
   assert.equal(await older.locator('.prompt-body').textContent(), first.prompt);
@@ -318,13 +345,20 @@ for (const theme of ['light', 'dark']) {
       await page.locator('#settings-model').selectOption('gpt-6.2-astra');
       await page.locator('[data-effort=ultra]').click();
       await page.locator('[data-policy=default]').click();
-      assert.match(await page.locator('#settings-preview').textContent(), /gpt-6.2-astra · ultra/);
+      await page.locator('[data-tier=ultrafast]').click();
+      assert.match(await page.locator('#settings-preview').textContent(), /gpt-6.2-astra · ultra · 超快/);
+      await page.locator('#settings-model').selectOption('gpt-6.1-terra');
+      assert.ok(await page.locator('[data-tier=ultrafast]').isDisabled());
+      assert.match(await page.locator('#settings-preview').textContent(), /gpt-6.1-terra · \w+ · 快速/);
+      await page.locator('#settings-model').selectOption('gpt-6.2-astra');
+      await page.locator('[data-tier=priority]').click();
       assert.equal(await page.evaluate(() => [...document.querySelectorAll('#settings-panel *, .topbar *')].some(el => {
         const r = el.getBoundingClientRect();
         return r.width && (r.left < -1 || r.right > innerWidth + 1);
       })), false, 'Settings overflow at ' + width);
       await page.locator('#settings-trigger').click();
-      assert.match(await page.locator('#settings-trigger').textContent(), /gpt-6.2-astra \/ ultra/);
+      assert.match(await page.locator('#settings-trigger').textContent(), /gpt-6.2-astra · ultra · 快速/);
+      assert.deepEqual(await page.locator('.speed-badge').allTextContents(), ['标准', '快速']);
     }
     await page.keyboard.press('/');
     const input = page.locator('#search-input');

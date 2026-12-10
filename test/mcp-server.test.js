@@ -59,6 +59,10 @@ test('MCP server exposes Antigravity MCP App resources, entrypoints, live stream
     assert.deepEqual(byName.get('app_get_state')._meta.ui.visibility, ['app']);
     assert.equal(byName.get('app_get_state').inputSchema.properties.wait_ms.default, 0);
     assert.ok(byName.get('codex_start').inputSchema.properties.reasoning_effort.enum.includes('ultra'));
+    for (const name of ['codex_start', 'app_update_settings']) {
+      assert.deepEqual(byName.get(name).inputSchema.properties.service_tier.enum,
+        ['auto', 'default', 'standard', 'priority', 'fast', 'ultrafast']);
+    }
     assert.ok(byName.get('codex_start').inputSchema.properties.resume_thread_id);
     assert.equal(byName.get('codex_start').inputSchema.properties.conversation_id.type, 'string');
     assert.equal(byName.get('codex_start').inputSchema.properties.conversation_title.type, 'string');
@@ -77,9 +81,10 @@ test('MCP server exposes Antigravity MCP App resources, entrypoints, live stream
     const startRes = await client.rpc('tools/call', {
       name: 'codex_start',
       arguments: { prompt: 'Run test job', cwd: tmpDir, title: 'Live streaming job',
-        conversation_id: 'conversation-a', conversation_title: 'Release validation' },
+        conversation_id: 'conversation-a', conversation_title: 'Release validation', service_tier: 'fast' },
     });
     assert.equal(startRes.result.structuredContent.action, 'started');
+    assert.match(startRes.result.content[0].text, /effort=medium \| speed=priority/);
     const runId = startRes.result.structuredContent.activeRunId;
     assert.ok(runId);
 
@@ -90,6 +95,8 @@ test('MCP server exposes Antigravity MCP App resources, entrypoints, live stream
     assert.equal(waitRes.result.isError, undefined);
     assert.equal(waitRes.result.structuredContent.timedOutWaiting, false);
     assert.equal(waitRes.result.structuredContent.run.status, 'completed');
+    assert.equal(waitRes.result.structuredContent.run.serviceTier, 'priority');
+    assert.match(waitRes.result.content[0].text, /speed=priority/);
     assert.equal(waitRes.result.structuredContent.run.threadId, 'thr-test-001');
     assert.equal(waitRes.result.structuredContent.run.conversationId, 'conversation-a');
     assert.equal(waitRes.result.structuredContent.run.conversationTitle, 'Release validation');
@@ -161,6 +168,32 @@ test('MCP server exposes Antigravity MCP App resources, entrypoints, live stream
 
 const call = (store, name, args, client) => dispatch(store, 'tools/call', { name, arguments: args }, client);
 
+test('settings preview and monitor summaries use the catalog while a historical turn retains its own speed', async t => {
+  const originalHome = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'catalog-preview-'));
+  fs.copyFileSync(path.join(__dirname, 'browser', 'fixtures', 'models_cache.json'),
+    path.join(process.env.CODEX_HOME, 'models_cache.json'), fs.constants.COPYFILE_EXCL);
+  t.after(() => {
+    if (originalHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = originalHome;
+  });
+  const store = new RunStore();
+  const { runId } = store.createRun({ model: 'fixture-full', reasoningEffort: 'ultra', serviceTier: 'ultrafast' });
+  store.finishRun(runId, { status: 'completed', exitCode: 0 });
+  const saved = (await call(store, 'app_update_settings', { model: 'fixture-mini', service_tier: 'ultrafast' })).structuredContent;
+  assert.equal(saved.settings.serviceTier, 'ultrafast');
+  assert.equal(saved.effectivePreview.serviceTier, 'priority');
+  assert.deepEqual(saved.availableModels.find(m => m.slug === 'fixture-mini').serviceTiers, ['default', 'priority']);
+  assert.equal(saved.availableModels.find(m => m.slug === 'fixture-full').serviceTierMeta.ultrafast.description, 'Fixture minimum latency');
+  const state = (await call(store, 'app_get_state', { selected_run_id: runId })).structuredContent;
+  assert.equal(state.selectedRun.serviceTier, 'ultrafast');
+  assert.deepEqual([state.settingsSummary.serviceTier, state.settingsSummary.effectiveServiceTier], ['ultrafast', 'priority']);
+  const monitor = await call(store, 'codex_start', {});
+  assert.match(monitor.content[0].text, /Next dispatch \[Codex fixture-mini \| effort=medium \| speed=priority\]/);
+  const waited = await call(store, 'codex_wait', { run_id: runId, wait_timeout_ms: 0 });
+  assert.match(waited.content[0].text, /fixture-full \| effort=ultra \| speed=ultrafast/);
+});
+
 test('state and settings requests wake the watcher without rereading unchanged snapshots or config', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-bridge-poll-io-'));
   const home = path.join(dir, 'codex');
@@ -202,28 +235,38 @@ test('two stdio servers share policy, live snapshots and waits while only the ow
     return response.result.structuredContent;
   };
   const initial = await payload(first, 'app_get_settings');
-  assert.deepEqual(initial.settings, { model: 'auto', reasoningEffort: 'auto', policyMode: 'enforce', updatedAt: null });
+  assert.deepEqual(initial.settings, { model: 'auto', reasoningEffort: 'auto', serviceTier: 'auto', policyMode: 'enforce', updatedAt: null });
+  assert.equal(initial.effectivePreview.serviceTier, 'default');
   assert.ok(initial.availableModels.some(model => model.slug === 'gpt-6.2-sol'));
-  for (const invalid of [{ model: '  ' }, { model: {} }, { reasoning_effort: 'lo' }, { policy_mode: 'lock' }, { typo: true }]) {
+  for (const invalid of [{ model: '  ' }, { model: {} }, { reasoning_effort: 'lo' }, { policy_mode: 'lock' },
+    { model: 'fixture', service_tier: 'superfast' }, { service_tier: null }, { typo: true }]) {
     assert.equal((await rpc(first, 'app_update_settings', invalid)).error.code, -32602);
   }
   assert.deepEqual((await payload(first, 'app_get_settings')).settings, initial.settings);
+  assert.equal((await rpc(first, 'codex_start', { prompt: 'invalid tier', service_tier: 'turbo' })).error.code, -32602);
   const settingsPoll = payload(first, 'app_get_state', { wait_ms: 2500 });
   await first.rpc('ping'); // The state request is subscribed before the sibling saves.
-  const settings = await payload(sibling, 'app_update_settings', { model: 'gpt-6.2-sol', reasoning_effort: 'high', policy_mode: 'cap' });
+  const settings = await payload(sibling, 'app_update_settings', { model: 'gpt-6.2-sol', reasoning_effort: 'high', policy_mode: 'cap', service_tier: 'fast' });
   assert.equal((await settingsPoll).settingsSummary.updatedAt, settings.settings.updatedAt);
   assert.deepEqual(await payload(first, 'app_get_settings'), settings);
+  assert.equal(settings.settings.serviceTier, 'priority');
   const waiting = payload(sibling, 'app_get_state', { wait_ms: 2500 });
   const start = await rpc(first, 'codex_start', {
-    prompt: 'HANG_FOREVER', cwd: dir, model: 'other', reasoning_effort: 'ultra',
+    prompt: 'HANG_FOREVER', cwd: dir, model: 'other', reasoning_effort: 'ultra', service_tier: 'ultrafast',
   });
   const { activeRunId, selectedRun, settingsSummary } = start.result.structuredContent;
   assert.match(start.result.content[0].text, /Policy applied.*capped/);
+  assert.match(start.result.content[0].text, /speed=priority.*speed capped/);
+  assert.equal(selectedRun.configSource.serviceTierSource, 'plugin_cap');
+  assert.equal(selectedRun.configSource.requestedServiceTier, 'ultrafast');
+  assert.equal(selectedRun.serviceTier, 'priority');
   assert.equal(selectedRun.configSource.effortSource, 'plugin_cap');
   assert.equal(selectedRun.configSource.modelSource, 'plugin_enforce');
   assert.equal(selectedRun.configSource.requestedEffort, 'ultra');
   assert.equal(selectedRun.reasoningEffort, 'high');
   assert.equal(settingsSummary.effectiveEffort, 'medium'); // Preview of a fresh exec without explicit arguments.
+  assert.equal(settingsSummary.serviceTier, 'priority');
+  assert.equal(settingsSummary.effectiveServiceTier, 'default'); // The ceiling does not increase the ordinary tier.
   const discovery = await waiting;
   // A settings rename may also have woken the first subscription.
   const observed = discovery.runs.length ? discovery : await payload(sibling, 'app_get_state', { wait_ms: 2500 });
@@ -238,6 +281,11 @@ test('two stdio servers share policy, live snapshots and waits while only the ow
   assert.equal(terminal.result.structuredContent.run.status, 'killed');
   assert.equal(terminal.result.structuredContent.timedOutWaiting, false);
   assert.match(terminal.result.content[0].text, /effort capped/);
+  assert.match(terminal.result.content[0].text, /speed=priority.*speed capped/);
+  const speedOnly = await payload(sibling, 'app_update_settings', { service_tier: 'standard' });
+  assert.deepEqual(speedOnly.settings, { ...settings.settings, serviceTier: 'default', updatedAt: speedOnly.settings.updatedAt });
+  assert.equal(speedOnly.effectivePreview.serviceTier, 'default');
+  assert.deepEqual(await payload(first, 'app_get_settings'), speedOnly);
 });
 
 test('RPC exposes incompatible caps in preview and rejects dispatch before creating a run', async t => {

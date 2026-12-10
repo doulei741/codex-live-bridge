@@ -337,11 +337,18 @@ class RunStore {
             const order = previous.rollout && entry.rollout
               ? previous.rollout.mtime - entry.rollout.mtime || previous.rollout.offset - entry.rollout.offset
               : previous.run.eventCount - entry.run.eventCount;
-            if (order > 0 || (order === 0 && entry.rollout && previous.rollout && previous.run.status === entry.run.status)) {
+            const sameTail = order === 0 && entry.rollout && previous.rollout && previous.run.status === entry.run.status;
+            if (order > 0 || sameTail) {
+              const observedTier = entry.run.serviceTier;
               entry.run = previous.run;
               entry.events = previous.events;
               entry.rollout = previous.rollout;
               entry.currentSnapshot = target;
+              // Replaying the identical rollout can fill a field missing from a legacy snapshot.
+              if (sameTail && !entry.run.serviceTier && observedTier) {
+                entry.run.serviceTier = observedTier;
+                this.#writeSnapshot(entry, target);
+              }
               return;
             }
           }
@@ -468,6 +475,7 @@ class RunStore {
   #detail({ run, owned }) {
     return {
       ...run,
+      serviceTier: run.serviceTier ?? '', // Older snapshots did not record the actual speed.
       ...(run.status === 'running' && !owned ? { externalReadOnly: true } : {}),
       durationMs: run.finishedAt === null ? Math.max(0, Date.now() - run.startedAt) : run.durationMs,
       filesChanged: run.filesChanged.map(change => ({ ...change })),
@@ -475,11 +483,11 @@ class RunStore {
     };
   }
 
-  createRun({ title, mode, model, reasoningEffort, sandbox, cwd, prompt, configSource, resumedFromThreadId = null,
+  createRun({ title, mode, model, reasoningEffort, serviceTier = '', sandbox, cwd, prompt, configSource, resumedFromThreadId = null,
     conversationId, conversationTitle }) {
     const run = {
       source: 'bridge', ...(configSource ? { configSource } : {}),
-      runId: randomUUID(), title, mode, model, reasoningEffort, sandbox, cwd,
+      runId: randomUUID(), title, mode, model, reasoningEffort, serviceTier, sandbox, cwd,
       conversationId: conversationId?.trim() || null, conversationTitle: conversationTitle?.trim() || null,
       status: 'running', threadId: null, resumedFromThreadId, startedAt: Date.now(), finishedAt: null,
       durationMs: 0, exitCode: null, eventCount: 0, commandCount: 0, filesChanged: [],

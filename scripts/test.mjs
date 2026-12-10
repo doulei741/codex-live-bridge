@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const testDir = path.join(root, 'test');
+const nameFilters = process.argv.slice(2).filter(arg => arg.startsWith('--test-name-pattern='));
 const files = process.argv.includes('--browser') ? [path.join(testDir, 'browser', 'monitor.cjs')]
   : fs.readdirSync(testDir).filter(name => name.endsWith('.test.js')).sort().map(name => path.join(testDir, name));
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-bridge-suite-'));
@@ -30,11 +31,12 @@ if (process.argv.includes('--browser') && !env.BROWSER_EXECUTABLE) {
   if (fs.existsSync(chromium.executablePath())) env.BROWSER_EXECUTABLE = chromium.executablePath();
 }
 try {
-  const result = spawnSync(process.execPath, ['--test', ...files], {
+  const result = spawnSync(process.execPath, ['--test', ...nameFilters, ...files], {
     cwd: dir('workspace'), env, stdio: 'inherit',
   });
   if (result.error) throw result.error;
   process.exitCode = result.status ?? 1;
 } finally {
-  fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
+  if (process.argv.includes('--keep-sandbox')) console.log('Retained suite directory:', sandbox);
+  else fs.rmSync(sandbox, { recursive: true, force: true, maxRetries: 4, retryDelay: 100 });
 }

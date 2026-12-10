@@ -12,22 +12,38 @@ test('reads current top-level Codex defaults, quoted keys, comments and escaped 
     '\uFEFF# model = "comment"',
     '"model" = "fixture#\\U00000041" # keep the hash in the string',
     "model_reasoning_effort = 'extra_high'",
+    '# service_tier = "ultrafast"',
+    'service_tier = "priority" # active root setting',
     'instructions = """',
     'model = "inside a multiline string"',
+    'service_tier = "default"',
     '[not_a_table]',
     '"""',
     '[profiles.alternate]',
     'model = "nested"',
     'model_reasoning_effort = "low"',
+    'service_tier = "ultrafast"',
   ].join('\r\n');
   const read = t.mock.method(fs, 'readFileSync', () => settings);
-  assert.deepEqual(readLocalCodexConfig(), { model: 'fixture#A', reasoningEffort: 'xhigh' });
+  assert.deepEqual(readLocalCodexConfig(), { model: 'fixture#A', reasoningEffort: 'xhigh', serviceTier: 'priority' });
   const expectedDir = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
   assert.deepEqual(read.mock.calls[0].arguments, [path.join(expectedDir, 'config.toml'), 'utf8']);
   const homeDir = path.resolve('isolated-cli');
   read.mock.mockImplementation(() => "model = 'second-read'");
   assert.deepEqual(readLocalCodexConfig(homeDir), { model: 'second-read' });
   assert.deepEqual(read.mock.calls[1].arguments, [path.join(homeDir, 'config.toml'), 'utf8']);
+});
+
+test('reads canonical or aliased root service tiers and ignores unsupported or malformed values', t => {
+  const read = t.mock.method(fs, 'readFileSync');
+  for (const [value, expected] of [
+    ["'standard'", 'default'], ['"fast"', 'priority'], ['"ultra\\u0066ast"', 'ultrafast'],
+    ["'default'", 'default'], ["'auto'"], ['"future"'], ['"priority" trailing'], ['unquoted'],
+    ['"fast#priority"'], ['"fast\\z"'],
+  ]) {
+    read.mock.mockImplementation(() => `"service_tier" = ${value}\n# service_tier = "ultrafast"`);
+    assert.deepEqual(readLocalCodexConfig(), expected ? { serviceTier: expected } : {});
+  }
 });
 
 test('nested, multiline, malformed and missing settings do not become CLI defaults', t => {

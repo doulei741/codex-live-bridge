@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { escapeHtml, renderMarkdown, prettifyCommand, formatItemDuration, fileUri, eventFilters,
-  exportMarkdown, modelContext, updateOutputText, trimExpiredRows } = require('../ui/ui-utils.js');
+  exportMarkdown, formatRunConfig, modelContext, updateOutputText, trimExpiredRows } = require('../ui/ui-utils.js');
 const { PollLoop } = require('../ui/poll-loop.js');
 
 test('command previews unwrap only recognized PowerShell/cmd invocations and preserve arguments', () => {
@@ -102,11 +102,12 @@ test('export reports raw shell and separates prompt, output fences, files, final
   const raw = 'pwsh -Command "npm test"';
   const marker = String.fromCharCode(96).repeat(3);
   const run = { title:'Fix', runId:'R1', threadId:'T1', resumedFromThreadId:'T0', status:'failed', model:'model',
-    reasoningEffort:'ultra', mode:'exec', sandbox:'workspace-write', cwd:'/w', durationMs:1400,
+    reasoningEffort:'ultra', serviceTier:'priority', mode:'exec', sandbox:'workspace-write', cwd:'/w', durationMs:1400,
     prompt:'Please ' + marker + ' test', error:'retry needed', filesChanged:[{path:'a.js',kind:'add'}],
     finalOutput:'## Done', usage:{input_tokens:43360, cached_input_tokens:36864, output_tokens:612, reasoning_output_tokens:1200} };
   const report = exportMarkdown(run, [{kind:'command', status:'completed', durationMs:1400, data:{command:raw, output:'hello', exitCode:0}}]);
-  for (const part of ['# Fix', 'R1', 'T0', 'T1', '43.4k in (85% cached) · 612 out · 1.2k reasoning',
+  for (const part of ['# Fix', 'R1', 'T0', 'T1', '- Model: model', '- Effort: ultra', '- Speed / 速度: priority（快速）',
+    '43.4k in (85% cached) · 612 out · 1.2k reasoning',
     marker + marker[0] + '\nPlease ' + marker + ' test', raw, 'exit 0 · 1.4s', 'hello', 'add · a.js', 'retry needed', '## Done']) {
     assert.ok(report.includes(part), part);
   }
@@ -114,7 +115,17 @@ test('export reports raw shell and separates prompt, output fences, files, final
   assert.equal(formatItemDuration(0), '0s');
   const context = modelContext({...run, finalOutput:'✓'.repeat(5000)});
   assert.ok(context.includes('R1 · failed') && context.includes('add a.js') && context.includes('retry needed'));
+  assert.ok(context.includes('model · ultra · 快速'));
   assert.ok(context.length < 4800 && !context.includes(raw));
+});
+
+test('monitor labels distinguish every recorded speed from legacy runs with no tier', () => {
+  const run = { model: 'gpt', reasoningEffort: 'high' };
+  for (const [serviceTier, label] of [['default', '标准'], ['priority', '快速'], ['ultrafast', '超快'], [null, '速度未记录']]) {
+    assert.equal(formatRunConfig({ ...run, serviceTier }), 'gpt · high · ' + label);
+  }
+  assert.equal(formatRunConfig(run), 'gpt · high · 速度未记录');
+  assert.ok(exportMarkdown(run, []).includes('- Speed / 速度: 未记录'));
 });
 
 function pollFixture(t) {

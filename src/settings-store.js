@@ -7,12 +7,41 @@ const { randomUUID } = require('node:crypto');
 const { publishSnapshot, retryFileLock, FILE_LOCK_ERRORS } = require('./atomic-json');
 
 const EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
+const SERVICE_TIERS = Object.freeze(['default', 'priority', 'ultrafast']);
+const SERVICE_TIER_CHOICES = Object.freeze(['auto', 'default', 'standard', 'priority', 'fast', 'ultrafast']);
 const POLICY_MODES = Object.freeze(['enforce', 'cap', 'default']);
-const DEFAULTS = Object.freeze({ model: 'auto', reasoningEffort: 'auto', policyMode: 'enforce', updatedAt: null });
+const DEFAULTS = Object.freeze({ model: 'auto', reasoningEffort: 'auto', serviceTier: 'auto', policyMode: 'enforce', updatedAt: null });
 const fallbackModels = ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-astra']
-  .map(slug => ({ slug, displayName: slug, efforts: EFFORTS }));
+  .map(slug => ({ slug, displayName: slug, efforts: EFFORTS,
+    serviceTiers: slug === 'gpt-6.1-terra' ? ['default', 'priority'] : SERVICE_TIERS }));
 let modelCache;
 const sleep = new Int32Array(new SharedArrayBuffer(4));
+
+function normalizeServiceTier(value) {
+  if (value === 'standard') return 'default';
+  if (value === 'fast') return 'priority';
+  if (value === 'auto' || SERVICE_TIERS.includes(value)) return value;
+}
+
+function modelTiers(entry) {
+  const supported = new Set(['default']);
+  const serviceTierMeta = {};
+  for (const list of [entry.additional_speed_tiers, entry.service_tiers]) {
+    if (!Array.isArray(list)) continue;
+    for (const tier of list) {
+      const id = normalizeServiceTier(typeof tier === 'string' ? tier : tier?.id);
+      if (!id || id === 'auto') continue;
+      supported.add(id);
+      const name = typeof tier.name === 'string' && tier.name.trim();
+      const description = typeof tier.description === 'string' && tier.description.trim();
+      if (name || description) {
+        serviceTierMeta[id] = { ...serviceTierMeta[id], ...(name && { name }), ...(description && { description }) };
+      }
+    }
+  }
+  return { serviceTiers: SERVICE_TIERS.filter(id => supported.has(id)),
+    ...(Object.keys(serviceTierMeta).length && { serviceTierMeta }) };
+}
 
 function fileStamp(file) {
   try {
@@ -43,6 +72,7 @@ function readAvailableModels(codexHome = process.env.CODEX_HOME || path.join(os.
       models.set(slug, {
         slug, displayName: typeof displayName === 'string' && displayName.trim() || slug,
         efforts: EFFORTS.filter(effort => supported.includes(effort) || (effort === 'xhigh' && supported.includes('extra_high'))),
+        ...modelTiers(entry),
         ...(typeof entry.description === 'string' && entry.description ? { description: entry.description } : {}),
       });
     }
@@ -61,6 +91,8 @@ function validatePatch(patch) {
       valid.model = value.trim();
     } else if (name === 'reasoningEffort' && (value === 'auto' || EFFORTS.includes(value))) {
       valid.reasoningEffort = value;
+    } else if (name === 'serviceTier' && normalizeServiceTier(value)) {
+      valid.serviceTier = normalizeServiceTier(value);
     } else if (name === 'policyMode' && POLICY_MODES.includes(value)) {
       valid.policyMode = value;
     } else {
@@ -177,4 +209,7 @@ class SettingsStore {
   }
 }
 
-module.exports = { SettingsStore, readAvailableModels, EFFORTS, POLICY_MODES, withWriteLock, fileStamp };
+module.exports = {
+  SettingsStore, readAvailableModels, EFFORTS, POLICY_MODES, SERVICE_TIERS, SERVICE_TIER_CHOICES, normalizeServiceTier,
+  withWriteLock, fileStamp,
+};

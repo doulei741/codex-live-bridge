@@ -28,7 +28,7 @@
               <h1 id="run-title" class="run-title">等待 Gemini 派发任务</h1>
             </div>
             <div class="topbar-actions">
-              <button id="settings-trigger" class="settings-trigger" type="button" aria-expanded="false" aria-controls="settings-panel" title="模型与思考强度设置">模型设置</button>
+              <button id="settings-trigger" class="settings-trigger" type="button" aria-expanded="false" aria-controls="settings-panel" title="设置模型、思考强度和速度"><span class="trigger-model">派发设置</span><span class="trigger-options"></span></button>
               <span id="run-timer" class="timer" aria-label="Elapsed time">00:00</span>
               <button id="btn-kill" class="danger-btn hidden" type="button" title="中止当前 Codex 进程">
                 中止
@@ -57,6 +57,10 @@
           <div class="settings-line" role="group" aria-labelledby="effort-label">
             <span id="effort-label">思考强度</span>
             <div id="settings-efforts" class="segments"></div>
+          </div>
+          <div class="settings-line" role="group" aria-labelledby="speed-label">
+            <span id="speed-label">速度</span>
+            <div id="settings-tiers" class="segments"></div>
           </div>
           <div class="settings-line" role="group" aria-labelledby="policy-label">
             <span id="policy-label">生效策略</span>

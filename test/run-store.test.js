@@ -312,11 +312,18 @@ test('slower rollout readers cannot overwrite a newer external snapshot in anoth
   t.after(() => { first.close(); second.close(); });
   const run = { ...runOptions, runId: 'ext-example', threadId: 'example', status: 'completed',
     startedAt: 1, finishedAt: 2, filesChanged: [], eventCount: 1 };
-  const publish = (store, offset, text) => store.upsertExternal({ ...run, finalOutput: text },
+  const publish = (store, offset, text, serviceTier) => store.upsertExternal({ ...run, finalOutput: text, serviceTier },
     [{ seq: 1, ts: 2, kind: 'agent_message', data: { text } }], { mtime: 42, offset });
   publish(first, 200, 'new');
-  publish(second, 100, 'old');
+  publish(second, 100, 'old', 'default');
   assert.equal(second.getRun(run.runId).finalOutput, 'new');
+  assert.equal(second.getRun(run.runId).serviceTier, ''); // An older offset cannot supply the speed.
+  publish(second, 200, 'other reader', 'priority');
+  const saved = JSON.parse(fs.readFileSync(path.join(dataDir, 'runs', run.runId + '.json'), 'utf8'));
+  assert.equal(saved.run.serviceTier, 'priority');
+  assert.equal(saved.run.finalOutput, 'new');
+  publish(first, 200, 'legacy reader');
+  assert.equal(first.getRun(run.runId).serviceTier, 'priority');
   for (let i = 0; i < HOT_RUN_CACHE_SIZE; i++) {
     first.finishRun(first.createRun(runOptions).runId, { status: 'completed' });
   }
@@ -471,7 +478,7 @@ test('temporarily retains more than 50 active runs and trims when a run finishes
 test('persists events and metadata, recovers stale runs once, and clears only finished disk history', async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-bridge-store-test-'));
   const store = new RunStore({ dataDir });
-  const finished = store.createRun(runOptions);
+  const finished = store.createRun({ ...runOptions, serviceTier: 'ultrafast' });
   const stale = store.createRun(runOptions);
   const runsDir = path.join(dataDir, 'runs');
   const diskRun = run => JSON.parse(fs.readFileSync(path.join(runsDir, `${run.runId}.json`), 'utf8'));
@@ -482,6 +489,7 @@ test('persists events and metadata, recovers stale runs once, and clears only fi
   store.addEvent(finished.runId, { kind: 'agent_message', data: { text: 'survives restart' } });
   store.finishRun(finished.runId, { status: 'completed', exitCode: 0 });
   assert.equal(diskRun(finished).events.length, 5);
+  assert.equal(diskRun(finished).run.serviceTier, 'ultrafast');
 
   const deadline = Date.now() + 2_000;
   while (diskRun(stale).events.length < 2 && Date.now() < deadline) {
@@ -492,11 +500,15 @@ test('persists events and metadata, recovers stale runs once, and clears only fi
   store.close();
   const deadPid = require('node:child_process').spawnSync(process.execPath, ['-e', '']).pid;
   const crashed = diskRun(stale);
+  delete crashed.run.serviceTier; // Simulate a snapshot written before speed telemetry.
   crashed.ownerPid = deadPid;
   fs.writeFileSync(path.join(runsDir, stale.runId + '.json'), JSON.stringify(crashed));
   const reloaded = new RunStore({ dataDir });
   assert.deepEqual(reloaded.getRun(finished.runId), store.getRun(finished.runId));
   assert.deepEqual(reloaded.getEvents(finished.runId), store.getEvents(finished.runId));
+  assert.equal(reloaded.listRuns().find(run => run.runId === finished.runId).serviceTier, 'ultrafast');
+  assert.equal(reloaded.getRun(stale.runId).serviceTier, '');
+  assert.equal(reloaded.listRuns().find(run => run.runId === stale.runId).serviceTier, '');
   assert.equal(reloaded.getRun(stale.runId).status, 'failed');
   assert.equal(reloaded.getRun(stale.runId).error, 'Bridge server restarted while run was in progress');
   assert.equal(diskRun(stale).events.at(-1).kind, 'run_finished');
@@ -514,6 +526,7 @@ test('persists events and metadata, recovers stale runs once, and clears only fi
 test('runner uses safe CLI flags and streams split UTF-8, CRLF and unterminated lines', async () => {
   const fixture = fakeRunner({
     mode: 'review', sandbox: 'workspace-write', cwd: '.', model: 'gpt-6.2-sol', reasoningEffort: 'high',
+    serviceTier: 'fast', localConfig: { serviceTier: 'ultrafast' },
   });
   const { runStore, child, run, invocation } = fixture;
   const { runId } = run;
@@ -522,12 +535,13 @@ test('runner uses safe CLI flags and streams split UTF-8, CRLF and unterminated 
   assert.equal(invocation.spawnOptions.detached, process.platform !== 'win32');
   assert.deepEqual(invocation.args, [
     'exec', '--json', '--model', 'gpt-6.2-sol', '--sandbox', 'read-only', '-C', process.cwd(), '-c',
-    'model_reasoning_effort="high"', '-o', invocation.outFile, '--skip-git-repo-check', '-',
+    'model_reasoning_effort="high"', '-c', 'service_tier="priority"', '-o', invocation.outFile, '--skip-git-repo-check', '-',
   ]);
   assert.equal(fixture.prompt, 'hello, 世界\nsecond line');
   assert.equal(child.stdin.writableEnded, true);
   assert.equal(run.sandbox, 'read-only');
   assert.equal(run.reasoningEffort, 'high');
+  assert.equal(run.serviceTier, 'priority');
 
   const waiting = runStore.waitForRun(runId, 5_000);
   const message = Buffer.from(
@@ -584,13 +598,14 @@ test('resumed runs set sandbox via config, use spawn cwd and retain their parent
   for (const [mode, sandbox] of [['exec', 'workspace-write'], ['review', 'read-only']]) {
     const { run, runStore, child, invocation, prompt } = fakeRunner({
       resumeThreadId: ' thread-one ', mode, sandbox: 'workspace-write', model: 'fixture',
-      reasoningEffort: 'extra_high', cwd: '.', ephemeral: true,
+      reasoningEffort: 'extra_high', serviceTier: 'standard', localConfig: { serviceTier: 'priority' },
+      cwd: '.', ephemeral: true,
     });
     child.stdout.write('{"type":"thread.started","thread_id":"thread-returned-by-codex"}\n');
     child.emit('close', 0, null);
     assert.deepEqual(invocation.args, [
       'exec', 'resume', '--json', '--model', 'fixture', '-c', 'model_reasoning_effort="xhigh"',
-      '-c', `sandbox_mode="${sandbox}"`, '-o', invocation.outFile,
+      '-c', 'service_tier="default"', '-c', `sandbox_mode="${sandbox}"`, '-o', invocation.outFile,
       '--skip-git-repo-check', '--ephemeral', 'thread-one', '-',
     ]);
     assert.equal(invocation.spawnOptions.cwd, process.cwd());
@@ -598,6 +613,7 @@ test('resumed runs set sandbox via config, use spawn cwd and retain their parent
     assert.equal(run.resumedFromThreadId, 'thread-one');
     assert.equal(runStore.getRun(run.runId).threadId, 'thread-returned-by-codex');
     assert.equal(runStore.listRuns()[0].resumedFromThreadId, 'thread-one');
+    assert.equal(runStore.listRuns()[0].serviceTier, 'default');
   }
 });
 
@@ -630,6 +646,24 @@ test('runner resolves explicit, environment, local and mode-specific defaults in
   settings = 'model = broken';
   check({ mode: 'review' }, 'gpt-6.2-sol', 'high');
   check({}, 'gpt-6.2-sol', 'medium');
+});
+
+test('new and resumed runs pass the tier supported by the effective model, including ultrafast', () => {
+  const availableModels = [
+    { slug: 'astra', serviceTiers: ['default', 'priority', 'ultrafast'] },
+    { slug: 'terra', serviceTiers: ['default', 'priority'] },
+  ];
+  for (const resumeThreadId of [undefined, 'earlier']) {
+    for (const [model, expected] of [['astra', 'ultrafast'], ['terra', 'priority']]) {
+      const { child, run, runStore, invocation } = fakeRunner({ resumeThreadId, model, availableModels,
+        localConfig: { serviceTier: 'default' }, serviceTier: 'ultrafast' });
+      child.emit('close', 0, null);
+      const overrides = invocation.args.filter((arg, index, all) => all[index - 1] === '-c' && arg.startsWith('service_tier='));
+      assert.deepEqual(overrides, [`service_tier="${expected}"`]);
+      assert.equal(runStore.getRun(run.runId).serviceTier, expected);
+      assert.equal(runStore.listRuns()[0].serviceTier, expected);
+    }
+  }
 });
 
 test('binary resolution prefers an existing override and picks the newest Windows install', () => {

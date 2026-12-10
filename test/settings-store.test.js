@@ -22,15 +22,29 @@ test('catalog reads the Codex cache in either shape, normalizes supported levels
   const entries = [
     { slug: ' fixture ', display_name: 'Fixture', description: 'Fast', supported_reasoning_levels: [
       { effort: 'max' }, { effort: 'none' }, 'high', 'extra_high', 'max', null,
-    ] },
+    ], service_tiers: [
+      { id: 'ultrafast', name: 'Ultrafast', description: 'Lowest latency' },
+      { id: 'priority', name: 'Fast', description: '2x speed, increased usage' },
+      { id: 'flex', description: 'Unknown tier' }, null, { id: 'auto' },
+    ], additional_speed_tiers: ['fast', 'standard'] },
+    { slug: 'legacy', additional_speed_tiers: ['fast', 'fast'] },
     { slug: 'unknown-efforts' }, { slug: 'fixture' }, { slug: ' ' }, null,
   ];
   const expected = [
-    { slug: 'fixture', displayName: 'Fixture', description: 'Fast', efforts: ['high', 'xhigh', 'max'] },
-    { slug: 'unknown-efforts', displayName: 'unknown-efforts', efforts: [] },
+    { slug: 'fixture', displayName: 'Fixture', description: 'Fast', efforts: ['high', 'xhigh', 'max'],
+      serviceTiers: ['default', 'priority', 'ultrafast'], serviceTierMeta: {
+        priority: { name: 'Fast', description: '2x speed, increased usage' },
+        ultrafast: { name: 'Ultrafast', description: 'Lowest latency' },
+      } },
+    { slug: 'legacy', displayName: 'legacy', efforts: [], serviceTiers: ['default', 'priority'] },
+    { slug: 'unknown-efforts', displayName: 'unknown-efforts', efforts: [], serviceTiers: ['default'] },
   ];
   const fallback = ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-astra'];
   assert.deepEqual(readAvailableModels(dir).map(model => model.slug), fallback);
+  for (const model of readAvailableModels(dir)) {
+    assert.deepEqual(model.serviceTiers, model.slug === 'gpt-6.1-terra'
+      ? ['default', 'priority'] : ['default', 'priority', 'ultrafast']);
+  }
   for (const data of [entries, { models: entries }]) {
     fs.writeFileSync(file, JSON.stringify(data));
     assert.deepEqual(readAvailableModels(dir), expected);
@@ -49,7 +63,7 @@ test('settings reject invalid partial patches atomically and retry transient Win
   const dir = fixture(t);
   const store = new SettingsStore({ dataDir: dir });
   const peer = new SettingsStore({ dataDir: dir });
-  const defaults = { model: 'auto', policyMode: 'enforce', reasoningEffort: 'auto', updatedAt: null };
+  const defaults = { model: 'auto', policyMode: 'enforce', reasoningEffort: 'auto', serviceTier: 'auto', updatedAt: null };
   assert.deepEqual(store.read(), defaults);
   const file = path.join(dir, 'settings.json');
   const rename = fs.renameSync;
@@ -58,27 +72,45 @@ test('settings reject invalid partial patches atomically and retry transient Win
     if (to === file && ++attempts < 3) throw Object.assign(new Error('busy'), { code: 'EPERM' });
     return rename(from, to);
   });
-  const saved = store.update({ model: 'vendor/model-v2', reasoningEffort: 'high', policyMode: 'cap' });
+  const saved = store.update({ model: 'vendor/model-v2', reasoningEffort: 'high', serviceTier: 'fast', policyMode: 'cap' });
   assert.equal(attempts, 3);
   assert.ok(saved.updatedAt > 0);
   assert.deepEqual(peer.read(), saved);
+  assert.equal(saved.serviceTier, 'priority');
   for (const patch of [{ model: '   ' }, { model: 'a\0b' }, { model: '--flag' }, { model: 42 },
+    { model: 'x', serviceTier: 'immediate' }, { serviceTier: false }, { serviceTier: null },
     { model: 'x', reasoningEffort: 'extra_high' }, { policyMode: 'lock' }, { updatedAt: 123 }, null]) {
     assert.throws(() => store.update(patch), TypeError);
     assert.deepEqual(store.read(), saved);
   }
   const changed = peer.update({ reasoningEffort: 'max' });
   assert.deepEqual(store.read(), changed);
+  assert.equal(changed.serviceTier, 'priority');
   assert.ok(changed.updatedAt > saved.updatedAt);
   assert.deepEqual(JSON.parse(fs.readFileSync(file, 'utf8')), changed);
   assert.deepEqual(fs.readdirSync(dir), ['settings.json']);
+});
+
+test('older settings default to auto and aliases persist as canonical tiers on the next update', t => {
+  const dir = fixture(t);
+  const file = path.join(dir, 'settings.json');
+  const legacy = { model: 'legacy', reasoningEffort: 'high', policyMode: 'default', updatedAt: 42 };
+  fs.writeFileSync(file, JSON.stringify(legacy));
+  const store = new SettingsStore({ dataDir: dir });
+  assert.deepEqual(store.read(), { ...legacy, serviceTier: 'auto' });
+  assert.equal(fs.readFileSync(file, 'utf8'), JSON.stringify(legacy));
+  for (const [input, canonical] of [['standard', 'default'], ['fast', 'priority'], ['ultrafast', 'ultrafast'], ['auto', 'auto']]) {
+    store.update({ serviceTier: input });
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepEqual(saved, { ...legacy, serviceTier: canonical, updatedAt: saved.updatedAt });
+  }
 });
 
 test('independent bridge processes merge simultaneous partial updates and all readers observe the committed settings', async t => {
   const dir = fixture(t);
   const store = new SettingsStore({ dataDir: dir });
   const initial = store.update({ reasoningEffort: 'low' });
-  const patches = [{ model: 'shared' }, { policyMode: 'cap' }, { reasoningEffort: 'xhigh' }];
+  const patches = [{ model: 'shared' }, { policyMode: 'cap' }, { reasoningEffort: 'xhigh' }, { serviceTier: 'ultrafast' }];
   const source = `
     const { SettingsStore } = require(process.argv[1]);
     const fs = require('node:fs');
@@ -106,7 +138,7 @@ test('independent bridge processes merge simultaneous partial updates and all re
   for (const [code] of await Promise.all(ended)) assert.equal(code, 0);
   const result = store.read();
   assert.ok(result.updatedAt > initial.updatedAt);
-  assert.deepEqual(result, { model: 'shared', policyMode: 'cap', reasoningEffort: 'xhigh', updatedAt: result.updatedAt });
+  assert.deepEqual(result, { model: 'shared', policyMode: 'cap', reasoningEffort: 'xhigh', serviceTier: 'ultrafast', updatedAt: result.updatedAt });
   assert.deepEqual(fs.readdirSync(dir), ['settings.json']);
 });
 
@@ -193,8 +225,8 @@ test('policy resolution follows precedence for each field independently and reco
   ];
   for (const [policy, pm, pe, rm, re, model, effort, modelSource, effortSource] of cases) {
     assert.deepEqual(sources(policy, pm, pe, rm, re), {
-      model, reasoningEffort: effort,
-      configSource: { modelSource, effortSource, ...(rm !== undefined && { requestedModel: rm }),
+      model, reasoningEffort: effort, serviceTier: 'default',
+      configSource: { modelSource, effortSource, serviceTierSource: 'builtin', ...(rm !== undefined && { requestedModel: rm }),
         ...(re !== undefined && { requestedEffort: re }) },
     });
   }
@@ -220,5 +252,71 @@ test('model capabilities refine the policy result and impossible hard caps preve
   }), /at or below low/);
   for (const availableModels of [[], [{ slug: 'custom', efforts: [] }]]) {
     assert.equal(resolveExecutionConfig({ ...inputs, availableModels }).reasoningEffort, 'ultra');
+  }
+});
+
+test('policies resolve speed independently from effort and preserve the original requested tier', () => {
+  const cases = [
+    // Policy, saved setting, Gemini argument, local config, effective tier, source.
+    ['enforce', 'fast', 'ultrafast', 'default', 'priority', 'plugin_enforce'],
+    ['enforce', 'default', undefined, 'ultrafast', 'default', 'plugin_enforce'],
+    ['enforce', 'auto', 'standard', 'priority', 'default', 'explicit'],
+    ['enforce', 'auto', 'auto', 'priority', 'priority', 'local_config'],
+    ['enforce', 'auto', 'auto', undefined, 'default', 'builtin'],
+    ['cap', 'fast', 'ultrafast', 'default', 'priority', 'plugin_cap'],
+    ['cap', 'default', 'auto', 'ultrafast', 'default', 'plugin_cap'],
+    ['cap', 'priority', 'standard', 'ultrafast', 'default', 'explicit'],
+    ['cap', 'priority', 'fast', undefined, 'priority', 'explicit'],
+    ['cap', 'auto', undefined, 'ultrafast', 'ultrafast', 'local_config'],
+    ['cap', 'ultrafast', undefined, undefined, 'default', 'builtin'],
+    ['default', 'priority', 'standard', 'ultrafast', 'default', 'explicit'],
+    ['default', 'ultrafast', 'auto', 'priority', 'ultrafast', 'plugin_default'],
+    ['default', 'priority', undefined, undefined, 'priority', 'plugin_default'],
+    ['default', 'auto', undefined, 'fast', 'priority', 'local_config'],
+    ['default', 'auto', 'auto', undefined, 'default', 'builtin'],
+  ];
+  for (const [policyMode, setting, requestedServiceTier, localTier, expected, source] of cases) {
+    const result = resolveExecutionConfig({ requestedServiceTier, env: {}, settings: { policyMode, serviceTier: setting },
+      localConfig: { serviceTier: localTier, reasoningEffort: 'low' } });
+    assert.equal(result.serviceTier, expected);
+    assert.equal(result.configSource.serviceTierSource, source);
+    assert.equal(result.configSource.requestedServiceTier, requestedServiceTier);
+    assert.equal(Object.hasOwn(result.configSource, 'requestedServiceTier'), requestedServiceTier !== undefined);
+    assert.equal(result.reasoningEffort, 'low');
+  }
+});
+
+test('speed aligns to the resolved model after applying plugin policy and respects a hard cap', () => {
+  const inputs = { requestedModel: 'quick', requestedServiceTier: 'ultrafast', env: {}, availableModels: [
+    { slug: 'quick', serviceTiers: ['default', 'priority', 'ultrafast'] },
+    { slug: 'regular', serviceTiers: ['default', 'priority'] },
+    { slug: 'standard-only', serviceTiers: ['default'] },
+  ] };
+  const model = 'regular';
+  for (const policyMode of ['enforce', 'cap', 'default']) {
+    const result = resolveExecutionConfig({ ...inputs, requestedModel: model, settings: { policyMode, serviceTier: 'auto' } });
+    assert.equal(result.serviceTier, 'priority');
+    assert.equal(result.configSource.serviceTierClampedFrom, 'ultrafast');
+    assert.equal(result.configSource.serviceTierSource, 'explicit');
+  }
+  const cap = resolveExecutionConfig({ ...inputs, settings: { model: 'standard-only', policyMode: 'cap', serviceTier: 'priority' } });
+  assert.equal(cap.model, 'standard-only');
+  assert.equal(cap.serviceTier, 'default');
+  assert.equal(cap.configSource.serviceTierSource, 'plugin_cap');
+  assert.equal(cap.configSource.serviceTierClampedFrom, 'priority');
+  const custom = resolveExecutionConfig({ ...inputs, requestedModel: 'unlisted' });
+  assert.equal(custom.serviceTier, 'ultrafast');
+  assert.equal(custom.configSource.serviceTierClampedFrom, undefined);
+  // Normalized Codex catalogs always have default. Injected catalogs may be incomplete.
+  const incompatible = resolveExecutionConfig({ ...inputs, settings: { policyMode: 'cap', serviceTier: 'default' },
+    availableModels: [{ slug: 'quick', serviceTiers: ['priority'] }] });
+  assert.match(incompatible.configError, /quick.*service tier at or below default/);
+  assert.equal(incompatible.configErrorCode, 'UNSUPPORTED_SERVICE_TIER');
+  for (const policyMode of ['enforce', 'default', 'cap']) {
+    const standard = resolveExecutionConfig({ ...inputs, requestedServiceTier: 'standard',
+      settings: { policyMode, serviceTier: policyMode === 'cap' ? 'ultrafast' : 'auto' },
+      availableModels: [{ slug: 'quick', serviceTiers: ['priority', 'ultrafast'] }] });
+    assert.equal(standard.serviceTier, 'default');
+    assert.match(standard.configError, /quick.*service tier at or below default/);
   }
 });

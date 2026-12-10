@@ -1,15 +1,17 @@
 import { Timeline, button, element, setText, type TimelineEvent } from './timeline';
 import { promptPreview } from './threads.js';
-import { formatUsage } from './ui-utils.js';
+import { formatUsage, speedLabel } from './ui-utils.js';
 
 export type FileChange = { path: string; kind: string };
 export interface RunSummary {
   runId: string; title: string; cwd: string; model: string; reasoningEffort: string; mode: string; sandbox: string;
+  serviceTier?: string | null;
   source?: string; externalReadOnly?: boolean; conversationId?: string; conversationTitle?: string;
   status: string; activityPreview?: string; startedAt: number; finishedAt: number | null; durationMs: number;
   threadId: string | null; resumedFromThreadId?: string | null; exitCode: number | null;
   eventCount: number; commandCount: number; filesChanged: FileChange[]; usage: Record<string, number> | null;
-  configSource?: { modelSource?: string; effortSource?: string; requestedModel?: string; requestedEffort?: string; capabilityClampedFrom?: string };
+  configSource?: { modelSource?: string; effortSource?: string; serviceTierSource?: string; requestedModel?: string;
+    requestedEffort?: string; requestedServiceTier?: string; capabilityClampedFrom?: string; serviceTierClampedFrom?: string };
 }
 export interface RunDetail extends RunSummary { prompt: string; finalOutput: string; stderr: string; error: string | null; }
 type Actions = {
@@ -32,6 +34,7 @@ export class Turn {
   private number = element('span', 'turn-number');
   private time = element('time', 'turn-time');
   private model = element('span', 'model-chip');
+  private speed = element('span', 'speed-badge');
   private policy = element('span', 'policy-badge');
   private prompt = element('div', 'prompt-body');
   private more: HTMLButtonElement;
@@ -55,7 +58,7 @@ export class Turn {
     this.time.textContent = new Date(run.startedAt).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
     this.time.title = new Date(run.startedAt).toLocaleString();
     const modelLine = element('div', 'model-line');
-    modelLine.append(this.model, this.policy);
+    modelLine.append(this.model, ' · ', this.speed, this.policy);
     header.append(this.sender, this.number, this.time, modelLine, this.copy);
     this.bubble.append(header, this.prompt, this.more);
     this.timeline = new Timeline(run, { ...actions, file: file => actions.file(file, this.summary.cwd) });
@@ -67,7 +70,9 @@ export class Turn {
     });
     this.export = button('导出 Markdown', 'micro-btn export-thread', () => actions.export(this.export));
     this.export.title = '复制整个对话的 Markdown';
-    this.attach = button('附加到对话', 'micro-btn attach-turn', () => { if (this.detail) actions.attach(this.detail, this.attach); });
+    this.attach = button('附加到对话', 'micro-btn attach-turn', () => {
+      if (this.detail) actions.attach({ ...this.detail, ...this.summary }, this.attach);
+    });
     footer.append(this.usage, this.resume, this.export, this.attach);
     this.node.append(this.bubble, response, footer);
   }
@@ -86,14 +91,21 @@ export class Turn {
     setText(this.sender, external ? '外部 CLI → GPT' : 'Gemini → GPT');
     this.number.hidden = total <= 1;
     setText(this.number, '第 ' + (index + 1) + ' 轮');
-    setText(this.model, run.model + ' · ' + run.reasoningEffort);
+    setText(this.model, (run.model || '模型未记录') + ' · ' + (run.reasoningEffort || '强度未记录'));
     this.model.title = run.mode + ' · ' + run.sandbox;
+    setText(this.speed, speedLabel(run.serviceTier));
+    this.speed.dataset.speed = run.serviceTier || '';
+    this.speed.title = run.serviceTier ? '速度 · ' + run.serviceTier : '未记录本轮速度';
     const source = run.configSource;
-    const origins = [source?.effortSource, source?.modelSource];
-    const policy = origins.includes('plugin_enforce') ? '强制锁定' : origins.includes('plugin_cap') ? '上限约束' : '';
-    this.policy.hidden = !policy && !source?.capabilityClampedFrom;
+    const origins = [source?.effortSource, source?.modelSource, source?.serviceTierSource];
+    const policy = origins.includes('plugin_cap') ? '上限约束' : origins.includes('plugin_enforce') ? '强制锁定' : '';
+    this.policy.hidden = !policy && !source?.capabilityClampedFrom && !source?.serviceTierClampedFrom;
     setText(this.policy, policy || '模型支持范围');
-    this.policy.title = [source?.requestedModel, source?.requestedEffort, source?.capabilityClampedFrom].filter(Boolean).join(' · ');
+    this.policy.title = [source?.requestedModel && '请求模型 ' + source.requestedModel,
+      source?.requestedEffort && '请求强度 ' + source.requestedEffort,
+      source?.requestedServiceTier && '请求速度 ' + source.requestedServiceTier,
+      source?.capabilityClampedFrom && '模型已从 ' + source.capabilityClampedFrom + ' 调低强度',
+      source?.serviceTierClampedFrom && '模型已从 ' + speedLabel(source.serviceTierClampedFrom) + ' 调低速度'].filter(Boolean).join(' · ');
     if (this.renderedPrompt !== this.detail?.prompt || !this.detail) {
       this.renderedPrompt = this.detail?.prompt;
       this.showPrompt();

@@ -6,6 +6,7 @@ const os = require('node:os');
 const { StringDecoder } = require('node:string_decoder');
 const { truncateText, messageData, TEXT_LIMIT } = require('./event-parser');
 const { externalRunId } = require('./run-store');
+const { normalizeServiceTier } = require('./settings-store');
 
 const CHUNK = 64 * 1024;
 const SCAN_BUDGET = 8 * 1024 * 1024;
@@ -64,6 +65,8 @@ function setConfig(run, config) {
   if (typeof config.model === 'string') run.model = config.model;
   const effort = config.reasoning_effort || config.effort;
   if (typeof effort === 'string') run.reasoningEffort = effort;
+  const tier = normalizeServiceTier(config.service_tier);
+  if (tier && tier !== 'auto') run.serviceTier = tier;
   const sandbox = config.sandbox_policy || config.permission_profile;
   const type = typeof sandbox === 'string' ? sandbox : sandbox?.type;
   if (type) run.sandbox = type;
@@ -152,7 +155,7 @@ function applyRecord(state, record, mtime) {
     }
     state.execSource = p.source === 'exec' || (!p.source && p.originator === 'codex_exec');
     state.run = { source: 'external', externalReadOnly: true, runId: externalRunId(threadId), threadId,
-      title: 'Codex CLI', cwd: p.cwd || '', mode: 'exec', model: '', reasoningEffort: '', sandbox: '',
+      title: 'Codex CLI', cwd: p.cwd || '', mode: 'exec', model: '', reasoningEffort: '', serviceTier: '', sandbox: '',
       startedAt: Date.parse(p.timestamp) || ts, finishedAt: null, durationMs: 0, status: 'running',
       resumedFromThreadId: null, eventCount: 0, commandCount: 0, filesChanged: [],
       exitCode: null, usage: null, prompt: '', finalOutput: '', stderr: '', error: null };

@@ -6,7 +6,7 @@ const path = require('node:path');
 const readline = require('node:readline');
 const { watch } = require('node:fs');
 const { ExternalSessionWatcher } = require('./external-session-watcher');
-const { SettingsStore, readAvailableModels, EFFORTS, POLICY_MODES } = require('./settings-store');
+const { SettingsStore, readAvailableModels, EFFORTS, POLICY_MODES, SERVICE_TIER_CHOICES } = require('./settings-store');
 const { RunStore } = require('./run-store');
 const { startCodexRun, killRun, isValidResumeThreadId, readLocalCodexConfig, resolveExecutionConfig } = require('./codex-runner');
 const { truncateText } = require('./event-parser');
@@ -22,6 +22,7 @@ const string = { type: 'string' };
 const boolean = { type: 'boolean' };
 const integer = { type: 'integer' };
 const runId = { ...string, minLength: 1 };
+const serviceTier = { ...string, enum: SERVICE_TIER_CHOICES };
 const appOnly = { ui: { visibility: ['app'] } };
 const tools = [
   {
@@ -35,6 +36,7 @@ const tools = [
         conversation_title: { ...string, description: 'Concise topic for this Antigravity conversation.' },
         mode: { ...string, enum: ['exec', 'review'] },
         reasoning_effort: { ...string, enum: ['auto', 'low', 'medium', 'high', 'xhigh', 'extra_high', 'max', 'ultra'] },
+        service_tier: serviceTier,
         resume_thread_id: { ...string, minLength: 1, description: 'Previous Codex threadId from codex_wait or codex_status.' },
         sandbox: { ...string, enum: ['workspace-write', 'read-only'] },
         ephemeral: boolean, skip_git_repo_check: boolean, timeout_ms: integer,
@@ -91,7 +93,7 @@ const tools = [
       type: 'object', additionalProperties: false,
       properties: {
         model: { ...string, minLength: 1 }, reasoning_effort: { ...string, enum: ['auto', ...EFFORTS] },
-        policy_mode: { ...string, enum: POLICY_MODES },
+        service_tier: serviceTier, policy_mode: { ...string, enum: POLICY_MODES },
       },
     },
     _meta: appOnly,
@@ -202,7 +204,7 @@ function previewRun(run) {
   }
   if (preview.configSource) {
     preview.configSource = { ...preview.configSource };
-    for (const key of ['requestedModel', 'requestedEffort']) {
+    for (const key of ['requestedModel', 'requestedEffort', 'requestedServiceTier']) {
       if (preview.configSource[key]) preview.configSource[key] = truncateText(preview.configSource[key], 120);
     }
   }
@@ -224,26 +226,32 @@ function settingsPayload(store) {
   const settings = sharedSettings(store).read();
   const localConfig = readLocalCodexConfig(undefined, configCache);
   const availableModels = readAvailableModels();
-  const { model, reasoningEffort, configError } = resolveExecutionConfig({ settings, localConfig, availableModels });
-  const effectivePreview = { model, reasoningEffort, policyMode: settings.policyMode };
+  const { model, reasoningEffort, serviceTier, configError } = resolveExecutionConfig({ settings, localConfig, availableModels });
+  const effectivePreview = { model, reasoningEffort, serviceTier, policyMode: settings.policyMode };
   if (configError) effectivePreview.error = configError;
   return { settings, localConfig, availableModels, effectivePreview };
 }
 
 function settingsSummary({ settings, effectivePreview }) {
-  return { ...settings, effectiveModel: effectivePreview.model, effectiveEffort: effectivePreview.reasoningEffort };
+  return { ...settings, effectiveModel: effectivePreview.model, effectiveEffort: effectivePreview.reasoningEffort,
+    effectiveServiceTier: effectivePreview.serviceTier };
+}
+
+function runConfigText(run) {
+  return `Codex ${run.model || 'n/a'} | effort=${run.reasoningEffort || 'n/a'} | speed=${run.serviceTier || 'n/a'}`;
 }
 
 function policyFeedback(run) {
   const source = run?.configSource;
   if (!source) return '';
   const applied = [];
-  for (const [field, origin] of [['model', source.modelSource], ['effort', source.effortSource]]) {
+  for (const [field, origin] of [['model', source.modelSource], ['effort', source.effortSource], ['speed', source.serviceTierSource]]) {
     const label = { plugin_enforce: 'enforced', plugin_cap: 'capped', plugin_default: 'default' }[origin];
     if (label) applied.push(field + ' ' + label);
   }
   if (source.capabilityClampedFrom) applied.push('model capability limit');
-  return applied.length ? `Policy applied: ${run.model} · ${run.reasoningEffort} (${applied.join(', ')} by Codex Live settings).` : '';
+  if (source.serviceTierClampedFrom) applied.push(`model speed limit (${source.serviceTierClampedFrom} → ${run.serviceTier})`);
+  return applied.length ? `Policy applied: ${runConfigText(run)} (${applied.join(', ')}).` : '';
 }
 
 function startResult(action, state, activeRunId, summary) {
@@ -265,8 +273,10 @@ function startResult(action, state, activeRunId, summary) {
     payload.nextSeq = event.seq;
   }
   const text = action === 'started'
-    ? `Codex run started (run_id: ${activeRunId}). Call codex_wait with {"run_id":"${activeRunId}"} to wait for completion.`
-    : 'Opened Codex Live monitor.';
+    ? `[${runConfigText(state.selectedRun)}]\nCodex run started (run_id: ${activeRunId}). Call codex_wait with {"run_id":"${activeRunId}"} to wait for completion.`
+    : `Opened Codex Live monitor. Next dispatch [${runConfigText({
+      model: summary.effectiveModel, reasoningEffort: summary.effectiveEffort, serviceTier: summary.effectiveServiceTier,
+    })}].`;
   return toolResult([text, action === 'started' && policyFeedback(state.selectedRun)].filter(Boolean).join('\n'), payload);
 }
 
@@ -283,7 +293,7 @@ function buildReviewPrompt(prompt, focus) {
 function formatWaitSummary(result) {
   const { run, timedOutWaiting } = result;
   const sec = (run.durationMs / 1000).toFixed(1);
-  const metadata = `[Codex ${run.model} | effort=${run.reasoningEffort} | sandbox=${run.sandbox} | status=${run.status} | exit=${run.exitCode ?? 'n/a'} | thread=${run.threadId || 'n/a'} | duration=${sec}s]`;
+  const metadata = `[${runConfigText(run)} | sandbox=${run.sandbox} | status=${run.status} | exit=${run.exitCode ?? 'n/a'} | thread=${run.threadId || 'n/a'} | duration=${sec}s]`;
   const header = [metadata, policyFeedback(run)].filter(Boolean).join('\n');
   if (timedOutWaiting) {
     return `${header}\nCodex is still running (${run.commandCount} commands, ${run.eventCount} events so far). Call codex_wait again with {"run_id":"${run.runId}"} to continue waiting.`;
@@ -316,7 +326,7 @@ async function callTool(store, { name, arguments: args = {} }, client) {
         conversationId: args.conversation_id, conversationTitle: args.conversation_title,
         title: args.title || (isReview ? (args.focus ? `Review: ${args.focus.slice(0, 60)}` : 'Codex read-only review') : undefined),
         mode: args.mode, model: args.model, sandbox: args.sandbox, ephemeral: args.ephemeral,
-        reasoningEffort: args.reasoning_effort, skipGitRepoCheck: args.skip_git_repo_check,
+        reasoningEffort: args.reasoning_effort, serviceTier: args.service_tier, skipGitRepoCheck: args.skip_git_repo_check,
         timeoutMs: args.timeout_ms, resumeThreadId: args.resume_thread_id,
       });
       return startResult('started', getState(store, { selected_run_id: run.runId, limit: 20 }), run.runId, summary);
@@ -358,6 +368,7 @@ async function callTool(store, { name, arguments: args = {} }, client) {
       const patch = {};
       if (args.model !== undefined) patch.model = args.model;
       if (args.reasoning_effort !== undefined) patch.reasoningEffort = args.reasoning_effort;
+      if (args.service_tier !== undefined) patch.serviceTier = args.service_tier;
       if (args.policy_mode !== undefined) patch.policyMode = args.policy_mode;
       try {
         sharedSettings(store).update(patch);
@@ -407,7 +418,7 @@ async function dispatch(store, method, params, client = {}) {
       try {
         return await callTool(store, params, client);
       } catch (error) {
-        if (error.code === 'UNSUPPORTED_EFFORT') throw new RpcError(-32602, error.message);
+        if (error.code === 'UNSUPPORTED_EFFORT' || error.code === 'UNSUPPORTED_SERVICE_TIER') throw new RpcError(-32602, error.message);
         if (error.code === 'SETTINGS_UNREADABLE') throw new RpcError(-32603, error.message);
         throw error;
       }

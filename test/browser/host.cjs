@@ -52,7 +52,8 @@ function installHost({ capabilities, initiallyHidden }) {
 
 async function openMonitor(t, browser, capabilities = {}, { multi = false, initiallyHidden = false } = {}) {
   const store = new RunStore();
-  const defaults = { mode: 'exec', model: 'fixture', reasoningEffort: 'high', sandbox: 'read-only', cwd: 'E:\\QA project' };
+  const defaults = { mode: 'exec', model: 'fixture-mini', reasoningEffort: 'high', serviceTier: 'default',
+    sandbox: 'read-only', cwd: 'E:\\QA project' };
   const previous = store.createRun({ ...defaults, title: 'Previous review', prompt: 'Review changes' });
   store.finishRun(previous.runId, { status: 'completed', exitCode: 0, finalOutput: '**Reviewed**' });
   const thread = multi ? { conversationId: 'release', conversationTitle: 'Release review' } : {};
@@ -70,6 +71,7 @@ async function openMonitor(t, browser, capabilities = {}, { multi = false, initi
   }
   await new Promise(resolve => setTimeout(resolve, 5));
   const live = store.createRun({ ...defaults, ...thread, title: 'Live run', prompt: 'Check the build',
+    serviceTier: 'priority', configSource: { serviceTierSource: 'plugin_cap', requestedServiceTier: 'ultrafast' },
     resumedFromThreadId: multi ? 'round-one' : undefined });
   const updateCommand = progress => store.addEvent(live.runId, {
     itemId: 'build', kind: 'command', status: 'in_progress',

@@ -166,6 +166,26 @@ test('tails multi-megabyte files once and buffers UTF-8 and incomplete lines acr
   assert.equal(f.handles.size, 0);
 });
 
+test('reports the latest observed model, effort and speed even when settings precede task_started', t => {
+  const f = fixture(t);
+  const file = f.write('tiers', meta('tiers') +
+    event('thread_settings_applied', { thread_settings: { model: 'sol', reasoning_effort: 'ultra', service_tier: 'ultrafast' } }) +
+    begin() + record('turn_context', { model: 'sol', effort: 'ultra' }));
+  const check = (model, effort, tier) => {
+    f.watcher.scan();
+    for (const run of [f.store.getRun('ext-tiers'), f.store.listRuns()[0]]) {
+      assert.deepEqual([run.model, run.reasoningEffort, run.serviceTier], [model, effort, tier]);
+    }
+  };
+  check('sol', 'ultra', 'ultrafast');
+  f.append(file, record('turn_context', { model: 'terra', effort: 'high', service_tier: 'priority' }) +
+    event('task_complete'));
+  check('terra', 'high', 'priority');
+  f.append(file, begin() + event('thread_settings_applied', { thread_settings: { service_tier: 'default' } }) +
+    record('turn_context', { service_tier: null }));
+  check('terra', 'high', 'default');
+});
+
 test('discovers both dates, excludes children and non-exec turns and deduplicates early and late bridge IDs', t => {
   const f = fixture(t);
   const bridgeThread = (threadId) => {

@@ -105,7 +105,7 @@ function exportThread(btn: HTMLButtonElement) {
   if (!current || pendingTurn()) return;
   const turns = current.turns.map(r => {
     const v = views.get(r.runId)!;
-    return { run: v.detail!, events: v.timeline.events };
+    return { run: { ...v.detail!, ...r }, events: v.timeline.events };
   });
   void copyText(buildThreadReport(turns), btn);
 }
@@ -364,7 +364,8 @@ function loadDemoMode() {
   runs = Array.from(demo.values(), p => p.detail);
   nav.load(runs);
   const initial = readDemoSettings();
-  updateSettings({ ...initial.settings, effectiveModel: initial.effectivePreview.model, effectiveEffort: initial.effectivePreview.reasoningEffort });
+  updateSettings({ ...initial.settings, effectiveModel: initial.effectivePreview.model, effectiveEffort: initial.effectivePreview.reasoningEffort,
+    effectiveServiceTier: initial.effectivePreview.serviceTier });
   selectRun('run-live-1', false);
 }
 async function bootstrap() {

@@ -1,6 +1,9 @@
 {
   "models": [
-    { "slug": "fixture-mini", "display_name": "Fixture Mini", "supported_reasoning_levels": [{ "effort": "medium" }, { "effort": "high" }] },
-    { "slug": "fixture-full", "display_name": "Fixture Full", "supported_reasoning_levels": [{ "effort": "high" }, { "effort": "ultra" }] }
+    { "slug": "fixture-mini", "display_name": "Fixture Mini", "supported_reasoning_levels": [{ "effort": "medium" }, { "effort": "high" }],
+      "additional_speed_tiers": ["fast"] },
+    { "slug": "fixture-full", "display_name": "Fixture Full", "supported_reasoning_levels": [{ "effort": "high" }, { "effort": "ultra" }],
+      "service_tiers": [{ "id": "priority", "name": "Fast", "description": "Fixture fast service" },
+        { "id": "ultrafast", "name": "Ultrafast", "description": "Fixture minimum latency" }] }
   ]
 }

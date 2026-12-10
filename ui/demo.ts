@@ -11,6 +11,7 @@ export function demoHistory() {
       mode: 'exec',
       model: 'gpt-6.2-sol',
       reasoningEffort: 'high',
+      serviceTier: 'priority',
       sandbox: 'workspace-write',
       cwd: '/work/codex-bridge',
       status: 'running',
@@ -34,6 +35,7 @@ export function demoHistory() {
       mode: 'review',
       model: 'gpt-6.2-sol',
       reasoningEffort: 'high',
+      serviceTier: 'default',
       sandbox: 'read-only',
       cwd: '/work/codex-bridge',
       status: 'completed',
@@ -52,7 +54,8 @@ export function demoHistory() {
   const demoDetail: RunDetail = {
     ...demoRuns[0],
     source: 'bridge', conversationId: 'bridge', conversationTitle: '事件流边界测试', activityPreview: 'npm test',
-    configSource: { modelSource: 'local', effortSource: 'plugin_enforce', requestedEffort: 'ultra' },
+    configSource: { modelSource: 'local_config', effortSource: 'plugin_enforce', requestedEffort: 'ultra',
+      serviceTierSource: 'plugin_enforce', requestedServiceTier: 'ultrafast' },
     prompt:
       '继续上轮审查，补齐事件解析的边界测试。验证 UTF-8 分块、非 JSON 诊断行和输出截断，完成后运行测试。',
     finalOutput: '',
@@ -133,6 +136,7 @@ export function demoHistory() {
   demoPages.set(demoDetail.runId, { detail: demoDetail, events: demoEvents });
   demoPages.set(previous.runId, { detail: previous, events: previousEvents });
   const external: RunDetail = { ...demoDetail, runId: 'ext-demo-cli', threadId: 'demo-cli', source: 'external',
+    model: 'gpt-6.2-astra', reasoningEffort: 'ultra', serviceTier: 'ultrafast',
     externalReadOnly: true, conversationId: '', conversationTitle: '', title: '核对演示稿资源', prompt: '检查演示稿中的本地图片链接。', cwd: '/work/roadshow-ppt',
     startedAt: now - 231000, resumedFromThreadId: null, filesChanged: [], usage: null, commandCount: 0,
     eventCount: 1, activityPreview: '校验图片链接', configSource: undefined };

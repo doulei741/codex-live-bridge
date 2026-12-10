@@ -55,17 +55,24 @@ Gemini 调用 `codex_start` 时，`conversation_title` 描述当前讨论的主�
 - **复制指令** copies that turn’s prompt. **复制 resume** copies its resume command. **导出 Markdown** copies the entire loaded conversation, including commands, output and replies.
 - 宿主支持时，点击文件可在 Antigravity 中打开，**附加到对话** 可将本轮摘要传给下一次 Gemini 对话。外部或其他窗口拥有的任务会显示只读状态。
 
-## Model and effort · 模型与推理强度
+## Model, reasoning effort and speed · 模型、思考强度与速度
 
-Open the model control in the top bar to choose a model, effort, and policy. Changes save immediately and apply on the next dispatch across windows sharing the plugin data directory. A turn’s header records the settings it actually used.
+The top-bar pill previews the next dispatch, for example **gpt-6.2-astra · ultra · 快速**. Open it to choose the model, reasoning effort, speed and policy. Changes apply to future dispatches across windows. Each turn header, running conversation and sidebar row shows its own recorded settings. Markdown exports include the speed for each turn. Older runs and external CLI sessions that did not report a tier show **速度未记录**.
+
+| Speed | MCP `service_tier` | Meaning |
+| --- | --- | --- |
+| 自动 | `auto` or omitted | Resolve from policy and local configuration. |
+| 标准 | `default` (alias `standard`) | Standard speed, including when the local CLI is configured for a faster tier. |
+| 快速 | `priority` (alias `fast`) | Faster responses with increased usage. Hover over the choice for the model’s description. |
+| 超快 | `ultrafast` | Fastest available response tier for latency-sensitive work on supported models. |
 
 | Policy | How dispatch resolves explicit Gemini arguments |
 | --- | --- |
 | 强制锁定 · Enforce | Each non-auto panel setting overrides the corresponding request. |
-| 上限约束 · Cap | Pin a chosen model and cap effort at the selected level. Lower requested effort is preserved. |
+| 上限约束 · Cap | Pin a chosen model and cap effort and speed independently. Slower requests stay at their requested tier. |
 | 仅作默认 · Default | Explicit arguments take priority. The panel supplies omitted values. |
 
-可用模型与强度来自 `$CODEX_HOME/models_cache.json`，缓存缺失时使用内置目录。不支持的档位会禁用。本机 Codex 默认值来自同目录的 `config.toml`，`CODEX_HOME` 默认为 `~/.codex`。审查模式始终使用只读沙箱。设置面板预览下一次派发的有效值。
+例如，`codex_start` 可以传入 `{"prompt":"Review the patch","service_tier":"fast"}`。开始和等待结果都会给出 `speed=priority` 或策略实际选定的档位。自动速度先采用本机 `$CODEX_HOME/config.toml` 的顶层 `service_tier`，未配置时采用标准速度。可用档位来自同目录的 `models_cache.json`，缺少目录时使用内置模型列表。模型不支持的速度按钮会禁用；若调用请求超出能力，会调低到模型支持的最近档位，例如 Terra 的超快会降到快速。**恢复自动** 会重置模型、强度与速度。审查模式始终使用只读沙箱。
 
 ## Development · 开发与验证
 
@@ -79,6 +86,8 @@ node scripts/bench.mjs
 ```
 
 The test launcher creates a fresh working directory, home, Codex configuration, and plugin data under `os.tmpdir()`. The integration suite uses a fixture CLI and isolated MCP servers. Set `BROWSER_EXECUTABLE` to use an installed Chromium browser. Linux CI uses Playwright’s `install --with-deps chromium`.
+
+For a focused run, `node scripts/test.mjs --keep-sandbox "--test-name-pattern=policies resolve speed"` runs matching tests and keeps the suite directory for inspection. Individual tests that clean up their own fixtures still do so.
 
 Open `dist/ui.html` in a browser and append `?demo=1&theme=light` or `?demo=1&theme=dark` to its address. The standalone preview includes three workspaces, two active conversations, and a working settings drawer. The benchmark reports uncompressed bundle bytes, retained V8 heap for 10,000 events and end-to-end JSONL → MCP stdio latency.
 
