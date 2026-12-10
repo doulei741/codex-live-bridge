@@ -6,7 +6,8 @@ const os = require('node:os');
 const { StringDecoder } = require('node:string_decoder');
 const { truncateText, messageData, TEXT_LIMIT } = require('./event-parser');
 const { externalRunId } = require('./run-store');
-const { normalizeServiceTier } = require('./settings-store');
+const { normalizeServiceTier, resolveModelContextWindow, readAvailableModels } = require('./settings-store');
+const { computeContextTelemetry } = require('./usage');
 
 const CHUNK = 64 * 1024;
 const SCAN_BUDGET = 8 * 1024 * 1024;
@@ -139,18 +140,63 @@ function completeItem(state, item, ts) {
   return true;
 }
 
+// The same observer is used while polling, immediately before finishing a turn,
+// and in MCP refreshes. Only last_token_usage describes the current context.
+function observeContext(state, type, p, ts) {
+  if (type === 'turn_context' || (type === 'event_msg' && p.type === 'task_started')) {
+    state.turnId = p.turn_id ?? (p.type === 'task_started' ? null : state.turnId);
+    if (type === 'turn_context' && typeof p.model === 'string') state.model = p.model;
+  }
+  if (type === 'event_msg' && p.type === 'token_count') {
+    const info = p.info;
+    const last = info?.last_token_usage;
+    if (!last) return false;
+    const usedTokens = last.total_tokens ?? ((last.input_tokens ?? 0) + (last.output_tokens ?? 0));
+    if (last.total_tokens == null && last.input_tokens == null && last.output_tokens == null) return false;
+    const windowTokens = info.model_context_window ?? resolveModelContextWindow(state.model || state.run?.model,
+      state.availableModels ?? readAvailableModels(state.codexHome))?.effectiveContextWindow;
+    const context = computeContextTelemetry({ usedTokens, windowTokens, compactionCount: state.compactionCount,
+      lastCompactedAt: state.lastCompactedAt, updatedAt: ts });
+    if (!context) return false;
+    state.context = context;
+    return true;
+  }
+  const isItem = type === 'event_msg' && p.type === 'item_completed' && p.item?.type === 'ContextCompaction';
+  if (type !== 'compacted' && !isItem) return false;
+  const turnId = p.turn_id ?? state.turnId;
+  const itemId = p.item?.id ?? p.id;
+  const last = state.marker;
+  const sameTurn = turnId && turnId === last?.turnId;
+  const nearby = (!turnId || !last?.turnId || sameTurn) && Math.abs(ts - last?.ts) <= 1000;
+  if (last && ((itemId && itemId === last.itemId) ||
+    (!last.paired && isItem !== last.isItem && (sameTurn || nearby)))) {
+    state.marker = { ...last, paired: true, itemId: itemId ?? last.itemId };
+    return false;
+  }
+  state.marker = { turnId, itemId, isItem, ts };
+  state.compactionCount = (state.compactionCount ?? 0) + 1;
+  state.lastCompactedAt = ts;
+  if (state.context) state.context = { ...state.context, compactionCount: state.compactionCount, lastCompactedAt: ts };
+  if (state.included && !state.bridgeTelemetryOnly) {
+    append(state, ts, 'context_compaction', {}, { status: 'completed', ...(itemId && { itemId }) });
+  }
+  return true;
+}
+
 function applyRecord(state, record, mtime) {
-  const p = record?.payload;
-  if (!p || typeof p !== 'object') return false;
-  const ts = Date.parse(record.timestamp) || mtime;
-  if (record.type === 'session_meta' && !state.run) {
+  const p = record?.payload || {};
+  const timestamp = Date.parse(record.timestamp);
+  const ts = Number.isFinite(timestamp) ? timestamp : mtime;
+  if (record.type === 'session_meta' && !state.threadId) {
     const threadId = p.id || p.session_id;
     if (p.parent_thread_id != null || p.source?.subagent || typeof threadId !== 'string' || !threadId) {
       state.ignored = true;
       return false;
     }
+    state.threadId = threadId;
     if (state.store.hasBridgeThread(threadId)) {
-      state.ignored = true;
+      state.bridgeTelemetryOnly = true;
+      state.model = state.store.findLatestRunByThread(threadId)?.model;
       return false;
     }
     state.execSource = p.source === 'exec' || (!p.source && p.originator === 'codex_exec');
@@ -158,11 +204,14 @@ function applyRecord(state, record, mtime) {
       title: 'Codex CLI', cwd: p.cwd || '', mode: 'exec', model: '', reasoningEffort: '', serviceTier: '', sandbox: '',
       startedAt: Date.parse(p.timestamp) || ts, finishedAt: null, durationMs: 0, status: 'running',
       resumedFromThreadId: null, eventCount: 0, commandCount: 0, filesChanged: [],
-      exitCode: null, usage: null, prompt: '', finalOutput: '', stderr: '', error: null };
+      exitCode: null, usage: null, context: null, prompt: '', finalOutput: '', stderr: '', error: null };
     return true;
   }
+  if (state.bridgeTelemetryOnly) return observeContext(state, record.type, p, ts);
   const run = state.run;
   if (!run) return false;
+  const observed = observeContext(state, record.type, p, ts);
+  if (observed) run.context = state.context ?? null;
   if (record.type === 'turn_context') {
     setConfig(run, p);
     return true;
@@ -171,7 +220,7 @@ function applyRecord(state, record, mtime) {
     setConfig(run, p.reasoning || {});
     return true;
   }
-  if (record.type !== 'event_msg') return false;
+  if (record.type !== 'event_msg') return observed;
   if (p.type === 'thread_settings_applied') {
     setConfig(run, p.thread_settings || {});
     return true;
@@ -189,10 +238,10 @@ function applyRecord(state, record, mtime) {
   if (!state.included) return false;
   switch (p.type) {
     case 'item_completed':
-      return !!p.item && completeItem(state, p.item, ts);
+      return observed || (!!p.item && completeItem(state, p.item, ts));
     case 'token_count': {
       const usage = p.info?.total_token_usage;
-      if (!usage) return false;
+      if (!usage) return observed;
       run.usage = {};
       for (const key of ['input_tokens', 'cached_input_tokens', 'output_tokens', 'reasoning_output_tokens']) {
         if (Number.isSafeInteger(usage[key])) run.usage[key] = usage[key];
@@ -212,7 +261,21 @@ function applyRecord(state, record, mtime) {
   }
 }
 
-function readTail(file, state, stat, budget, buffer) {
+const ENVELOPE = /^\s*\{\s*(?:"timestamp"\s*:\s*"([^"]*)"\s*,\s*)?"type"\s*:\s*"([^"]+)"/;
+const CONTEXT_TYPES = new Set(['event_msg', 'turn_context', 'compacted']);
+
+// Filter common envelopes without decoding transcripts and tool output.
+// For nonstandard key order, defer to the regular JSON parser.
+function parseRecord(line, telemetryOnly) {
+  if (telemetryOnly) {
+    const type = ENVELOPE.exec(line)?.[2];
+    if (type && !CONTEXT_TYPES.has(type)) return null;
+    if (type === 'event_msg' && !/"(?:token_count|task_started|ContextCompaction)"/.test(line)) return null;
+  }
+  try { return JSON.parse(line); } catch { return null; }
+}
+
+function readTail(file, state, stat, budget, buffer, apply = applyRecord) {
   const fd = fs.openSync(file, 'r');
   const start = state.offset;
   try {
@@ -225,18 +288,30 @@ function readTail(file, state, stat, budget, buffer) {
       for (let i = 0; i < lines.length; i++) {
         const part = lines[i];
         if (!state.discardLine) state.partial += part;
+        if (!state.checkedHeader && state.partial.length >= CHUNK) {
+          state.checkedHeader = true;
+          const header = ENVELOPE.exec(state.partial.slice(0, 512));
+          if (header?.[2] === 'compacted') {
+            // Replacement history can exceed even MAX_LINE. Only its envelope
+            // and the enclosing turn identify this compaction.
+            state.markerRecord = { type: 'compacted', timestamp: header[1] };
+          }
+          if (state.markerRecord || (state.bridgeTelemetryOnly && header && !CONTEXT_TYPES.has(header[2]))) {
+            state.discardLine = true;
+            state.partial = '';
+          }
+        }
         if (state.partial.length > MAX_LINE) {
           state.partial = '';
           state.discardLine = true;
         }
         if (i === lines.length - 1) break;
-        let record;
-        if (!state.discardLine) {
-          try { record = JSON.parse(state.partial); } catch { /* Skip incomplete/corrupt records. */ }
-        }
+        const record = state.markerRecord || (!state.discardLine && parseRecord(state.partial, state.bridgeTelemetryOnly));
         state.partial = '';
         state.discardLine = false;
-        if (record && applyRecord(state, record, stat.mtimeMs)) state.dirty = true;
+        state.checkedHeader = false;
+        state.markerRecord = null;
+        if (record && apply(state, record, stat.mtimeMs)) state.dirty = true;
         if (state.ignored) break;
       }
     }
@@ -244,6 +319,51 @@ function readTail(file, state, stat, budget, buffer) {
     fs.closeSync(fd);
   }
   return state.offset - start;
+}
+
+const recentReads = new Map();
+function readThreadRolloutContext(threadId, { codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex'),
+  model, availableModels, now = Date.now } = {}) {
+  if (typeof threadId !== 'string' || !threadId || /[\\/\x00-\x1f]/.test(threadId)) return null;
+  const root = path.join(codexHome, 'sessions');
+  const day = new Date(typeof now === 'function' ? now() : now);
+  const suffix = '-' + threadId + '.jsonl';
+  for (let i = 0; i <= 14; i++, day.setDate(day.getDate() - 1)) {
+    const dir = dayDirectory(root, day);
+    let names;
+    try { names = fs.readdirSync(dir); } catch { continue; }
+    const name = names.filter(n => n.startsWith('rollout-') && n.endsWith(suffix)).sort().at(-1);
+    if (!name) continue;
+    const file = path.join(dir, name);
+    try {
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile()) continue;
+      let state = recentReads.get(file);
+      if (!state || state.ino !== stat.ino || state.offset > stat.size ||
+          (state.offset === stat.size && state.mtime !== stat.mtimeMs) ||
+          state.initialModel !== model || state.availableModels !== availableModels) {
+        state = { codexHome, model, initialModel: model, availableModels, bridgeTelemetryOnly: true,
+          ino: stat.ino, offset: 0, partial: '', decoder: new StringDecoder('utf8') };
+      }
+      const observe = (s, record, mtime) => {
+        const ts = Date.parse(record?.timestamp);
+        return record && observeContext(s, record.type, record.payload || {}, Number.isFinite(ts) ? ts : mtime);
+      };
+      if (state.offset < stat.size) readTail(file, state, stat, stat.size, Buffer.allocUnsafe(CHUNK), observe);
+      state.mtime = stat.mtimeMs;
+      recentReads.delete(file);
+      recentReads.set(file, state);
+      if (recentReads.size > 32) recentReads.delete(recentReads.keys().next().value);
+      // Accept a complete final JSON object even if the writer has not added a
+      // newline yet. The cached cursor applies it just once on the next append.
+      const snapshot = { ...state };
+      if (state.partial && !state.discardLine) observe(snapshot, parseRecord(state.partial, true), stat.mtimeMs);
+      return snapshot.context ? { ...snapshot.context } : null;
+    } catch {
+      recentReads.delete(file);
+    }
+  }
+  return null;
 }
 
 // Rehydrate terminal snapshots on demand. The store applies history retention;
@@ -271,8 +391,10 @@ function restoreHistory(state) {
 
 class ExternalSessionWatcher {
   constructor({ store, codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex'),
-    intervalMs = 1000, idleIntervalMs = 15_000, staleMs = 600_000, now = Date.now }) {
+    intervalMs = 1000, idleIntervalMs = 15_000, staleMs = 600_000, now = Date.now, availableModels }) {
     this.store = store;
+    this.codexHome = codexHome;
+    this.availableModels = availableModels;
     this.root = path.join(codexHome, 'sessions');
     this.intervalMs = intervalMs;
     this.idleIntervalMs = idleIntervalMs;
@@ -324,6 +446,11 @@ class ExternalSessionWatcher {
   }
 
   publish(state, now) {
+    if (state.bridgeTelemetryOnly) {
+      if (state.dirty && state.context) this.store.updateThreadContext(state.threadId, state.context);
+      state.dirty = false;
+      return;
+    }
     const run = state.run;
     if (!run) return;
     if (!state.included) {
@@ -352,19 +479,22 @@ class ExternalSessionWatcher {
     let state = this.files.get(file);
     if (!state || state.replay || stat.ino !== state.ino || stat.size < state.offset) {
       if (state?.published && !state.replay) this.store.removeExternal(state.run.runId);
-      state = { store: this.store, ino: stat.ino, offset: 0, decoder: new StringDecoder('utf8'), partial: '', events: [] };
+      state = { store: this.store, codexHome: this.codexHome, availableModels: this.availableModels,
+        ino: stat.ino, offset: 0, decoder: new StringDecoder('utf8'), partial: '', events: [] };
       this.files.set(file, state);
     }
     state.mtime = stat.mtimeMs;
     if (state.ignored) return 0;
     if (state.run && this.store.hasBridgeThread(state.run.threadId)) {
+      // An in-flight resume has not yet confirmed that this is its actual thread.
+      if (!this.store.findLatestRunByThread(state.threadId)?.threadId) return 0;
       this.store.removeExternal(state.run.runId);
-      Object.assign(state, { published: false, run: null, events: [], partial: '', ignored: true });
-      return 0;
+      Object.assign(state, { model: state.model || state.run.model, published: false, run: null,
+        events: null, bridgeTelemetryOnly: true, dirty: true });
     }
     let bytesRead = 0;
     if (state.offset < stat.size && budget > 0) {
-      if (!restoreHistory(state)) return 0;
+      if (!state.bridgeTelemetryOnly && !restoreHistory(state)) return 0;
       try { bytesRead = readTail(file, state, stat, budget, this.buffer); }
       catch (error) {
         if (!error.code) throw error;
@@ -457,4 +587,4 @@ class ExternalSessionWatcher {
   }
 }
 
-module.exports = { ExternalSessionWatcher, writerIsActive };
+module.exports = { ExternalSessionWatcher, writerIsActive, readThreadRolloutContext };

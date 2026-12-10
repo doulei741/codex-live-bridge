@@ -77,6 +77,18 @@
           <div id="active-runs-list" class="active-runs-list"></div>
         </section>
 
+        <section id="context-bar" class="context-bar" hidden aria-label="上下文用量">
+          <div class="context-reading">
+            <span id="context-label"></span>
+            <span id="context-badge" class="context-badge" hidden></span>
+          </div>
+          <div class="context-actions">
+            <button id="btn-remind-compact" class="micro-btn" type="button" hidden>提醒 Gemini</button>
+            <button id="btn-compact" class="micro-btn compact-btn" type="button">压缩上下文</button>
+          </div>
+          <div class="context-meter" role="progressbar" aria-labelledby="context-label" aria-valuemin="0" aria-valuemax="100"><span></span></div>
+          <p id="context-error" role="status" hidden></p>
+        </section>
         <section id="timeline-controls" class="timeline-controls" hidden aria-label="时间线工具">
           <div class="filter-group" role="group" aria-label="事件筛选">
             <button class="filter-pill active" data-filter="all" data-label="全部" type="button">全部 0</button>

@@ -5,6 +5,21 @@ const assert = require('node:assert/strict');
 const { escapeHtml, renderMarkdown, prettifyCommand, formatItemDuration, fileUri, eventFilters,
   exportMarkdown, formatRunConfig, modelContext, updateOutputText, trimExpiredRows } = require('../ui/ui-utils.js');
 const { PollLoop } = require('../ui/poll-loop.js');
+const { formatContextUsage, contextRemindText } = require('../ui/ui-utils.js');
+const { computeContextTelemetry } = require('../src/usage.js');
+
+test('context labels, Markdown snapshots and Gemini reminders use the selected thread telemetry', () => {
+  const context = computeContextTelemetry({ usedTokens: 229000, windowTokens: 258400 });
+  const run = { title: 'Trajectory', threadId: 'T1', context };
+  assert.equal(formatContextUsage(null), '上下文 待统计');
+  assert.equal(formatContextUsage(context), '上下文 88.6% · 229.0k / 258.4k');
+  assert.equal(contextRemindText(run), 'Codex thread T1 is at 88.6% context (229.0k/258.4k). '
+    + 'Please prioritize calling codex_compact({"thread_id":"T1"}) before sending further resumed turns.');
+  assert.equal(contextRemindText({ context }), '');
+  assert.equal(contextRemindText({ ...run, ephemeral: true }), '');
+  assert.equal(contextRemindText({ ...run, context: { ...context, status: 'normal' } }), '');
+  assert.match(exportMarkdown(run, []), /- Context: 229\.0k \/ 258\.4k \(88\.6%, 29\.4k left\)/);
+});
 
 test('command previews unwrap only recognized PowerShell/cmd invocations and preserve arguments', () => {
   const cases = [

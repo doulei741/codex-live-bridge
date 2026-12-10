@@ -1,5 +1,6 @@
 import type { RunSummary, RunDetail } from './turn';
 import type { TimelineEvent as NormalizedEvent } from './timeline';
+import { computeContextTelemetry } from '../src/usage.js';
 
 export function demoHistory() {
   const demoPages = new Map<string, {detail: RunDetail; events: NormalizedEvent[]}>();
@@ -28,6 +29,7 @@ export function demoHistory() {
         { path: 'test/event-parser.test.js', kind: 'add' },
       ],
       usage: { input_tokens: 43360, cached_input_tokens: 36864, output_tokens: 612, reasoning_output_tokens: 1200 },
+      context: computeContextTelemetry({ usedTokens: 110400, windowTokens: 258400, updatedAt: now }),
     },
     {
       runId: 'run-prev-0',
@@ -139,7 +141,8 @@ export function demoHistory() {
     model: 'gpt-6.2-astra', reasoningEffort: 'ultra', serviceTier: 'ultrafast',
     externalReadOnly: true, conversationId: '', conversationTitle: '', title: '核对演示稿资源', prompt: '检查演示稿中的本地图片链接。', cwd: '/work/roadshow-ppt',
     startedAt: now - 231000, resumedFromThreadId: null, filesChanged: [], usage: null, commandCount: 0,
-    eventCount: 1, activityPreview: '校验图片链接', configSource: undefined };
+    eventCount: 1, activityPreview: '校验图片链接', configSource: undefined,
+    context: computeContextTelemetry({ usedTokens: 191216, windowTokens: 258400, updatedAt: now }) };
   demoPages.set(external.runId, { detail: external, events: [
     { seq: 1, ts: now - 2000, kind: 'agent_message', data: { text: '已读取演示稿清单，正在校验图片链接。' } },
   ] });
@@ -148,6 +151,31 @@ export function demoHistory() {
     conversationTitle: '检查轨迹回放', conversationId: 'simulation', title: '检查轨迹回放', cwd: '/work/robot-sim',
     prompt: '回放最近一次仿真，检查末端轨迹是否连续。', finalOutput: '轨迹连续，所有采样点均在设定的误差范围内。', commandCount: 0 };
   demoPages.set(robot.runId, { detail: robot, events: [{seq: 1, ts: robot.finishedAt!, kind: 'agent_message', data: {text: robot.finalOutput}}] });
+  const followup: RunDetail = { ...robot, runId: 'sim-followup', resumedFromThreadId: robot.threadId,
+    startedAt: now - 180000, finishedAt: now - 135000, durationMs: 45000, title: '核对采样误差',
+    prompt: '继续核对回放数据，列出误差最大的采样区间。', finalOutput: '末段采样误差最大，仍在允许范围内。',
+    context: computeContextTelemetry({ usedTokens: 229000, windowTokens: 258400, updatedAt: now - 135000 }) };
+  demoPages.set(followup.runId, { detail: followup, events: [{ seq: 1, ts: followup.finishedAt!, kind: 'agent_message',
+    data: { text: followup.finalOutput } }] });
   for (const page of demoPages.values()) page.detail.eventCount = page.events.at(-1)?.seq || 0;
   return demoPages;
+}
+
+export function demoCompact(run: RunSummary) {
+  const now = Date.now();
+  const before = run.context;
+  const windowTokens = before?.windowTokens ?? 258400;
+  const afterTokens = Math.min(before?.usedTokens ?? 36700, 36700);
+  const context = computeContextTelemetry({ usedTokens: afterTokens, windowTokens, source: 'app_server',
+    compactionCount: (before?.compactionCount || 0) + 1, beforeCompactTokens: before?.usedTokens,
+    afterCompactTokens: afterTokens, lastCompactedAt: now, updatedAt: now });
+  const detail: RunDetail = { ...run, runId: 'demo-compact-' + crypto.randomUUID(), source: 'bridge', externalReadOnly: false,
+    mode: 'compact', sandbox: 'read-only', resumedFromThreadId: run.threadId, title: '手动压缩上下文', status: 'completed',
+    prompt: '用户在 Codex Live 手动触发原生上下文压缩（/compact）', finalOutput: '上下文已压缩，可以继续当前线程。',
+    usage: null, context, startedAt: now, finishedAt: now, durationMs: 0, exitCode: 0, stderr: '', error: null,
+    eventCount: 1, commandCount: 0, filesChanged: [], activityPreview: '' };
+  const events: NormalizedEvent[] = [{ seq: 1, ts: now, kind: 'context_compaction', status: 'completed',
+    data: { beforeTokens: before?.usedTokens, afterTokens, windowTokens, beforePercent: before?.usedPercent,
+      afterPercent: context.usedPercent, savedTokens: before ? before.usedTokens - afterTokens : null } }];
+  return { detail, events };
 }

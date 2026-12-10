@@ -1,4 +1,4 @@
-import { groupThreads, groupWorkspaces } from './threads.js';
+import { groupThreads, groupWorkspaces, contextTarget } from './threads.js';
 import { formatRunConfig } from './ui-utils.js';
 import { button, element, setText, clockDuration } from './timeline';
 import type { RunSummary } from './turn';
@@ -8,6 +8,14 @@ export interface Thread {
   active: RunSummary | null; activeRuns: RunSummary[]; latest: RunSummary; external: boolean;
 }
 export function primary(thread: Thread) { return thread.active || thread.latest; }
+function setContextPill(pill: HTMLElement, context: RunSummary['context']) {
+  pill.hidden = !context || context.status === 'normal';
+  if (!context || pill.hidden) return;
+  pill.dataset.status = context.status;
+  setText(pill, context.usedPercent + '%');
+  pill.title = '上下文用量 ' + context.usedPercent + '%';
+  pill.setAttribute('aria-label', pill.title);
+}
 
 export class Navigation {
   threads: Thread[] = [];
@@ -49,7 +57,9 @@ export class Navigation {
     const visibleLive = visible.filter(t => t.active);
     const key = JSON.stringify([current?.id, this.workspace, this.threads.map(t => {
       const r = primary(t);
-      return [t.id, t.title, t.cwd, t.turns.length, r.runId, r.status, r.finishedAt, r.model, r.reasoningEffort, r.serviceTier, t.external];
+      const { context } = contextTarget(t);
+      return [t.id, t.title, t.cwd, t.turns.length, r.runId, r.status, r.finishedAt, r.model, r.reasoningEffort, r.serviceTier, t.external,
+        context?.status === 'normal' ? null : context?.usedPercent];
     })]);
     if (key !== this.sidebarKey) {
       this.sidebarKey = key;
@@ -113,7 +123,7 @@ export class Navigation {
         const heading = element('span', 'active-heading');
         heading.append(element('span', 'active-workspace'), element('span', 'active-title'));
         const byline = element('span', 'active-byline');
-        byline.append(element('span', 'turn-count'), element('span', 'source-badge', '外部 CLI'), element('span', 'active-preview'));
+        byline.append(element('span', 'turn-count'), element('span', 'context-pill'), element('span', 'source-badge', '外部 CLI'), element('span', 'active-preview'));
         card.append(element('span', 'status-dot running'), heading, element('time', 'active-timer'), element('span', 'active-config'), byline);
         this.cards.set(thread.id, card);
       }
@@ -125,6 +135,7 @@ export class Navigation {
       const config = formatRunConfig(r);
       setText(card.querySelector('.active-config')!, config);
       setText(card.querySelector('.turn-count')!, thread.turns.length + ' 轮');
+      setContextPill(card.querySelector<HTMLElement>('.context-pill')!, contextTarget(thread).context);
       setText(card.querySelector('.active-preview')!, r.activityPreview || '等待下一步');
       card.querySelector<HTMLElement>('.source-badge')!.hidden = r.source !== 'external';
       card.title = [thread.cwd, thread.title, config, r.activityPreview].filter(Boolean).join('\n');
@@ -142,8 +153,10 @@ export class Navigation {
     const row = button('', 'sidebar-item', () => this.selectRun(run.runId));
     row.setAttribute('aria-current', String(thread.id === this.selected?.id));
     const top = element('span', 'sidebar-item-top');
+    const pill = element('span', 'context-pill');
+    setContextPill(pill, contextTarget(thread).context);
     top.append(element('span', 'status-dot ' + run.status), element('span', 'sidebar-item-title', thread.title),
-      element('span', 'turn-count', thread.turns.length + ' 轮'));
+      pill, element('span', 'turn-count', thread.turns.length + ' 轮'));
     const meta = element('span', 'sidebar-item-sub');
     if (pinned) meta.append(element('span', 'sidebar-workspace', thread.workspaceName));
     else meta.append(element('span', 'sidebar-config', config));

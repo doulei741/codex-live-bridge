@@ -88,6 +88,7 @@ interface NormalizedEvent {
     | 'tool_call'
     | 'web_search'
     | 'todo_list'
+    | 'context_compaction'
     | 'turn_completed'
     | 'system_log'
     | 'run_finished';
@@ -132,12 +133,13 @@ interface RunSummary {
   runId: string;
   source: 'bridge' | 'external';
   externalReadOnly?: boolean;
+  ephemeral?: boolean; // A temporary thread ID is usable for tracing this run only.
   activityPreview?: string;
   configSource?: { modelSource: string; effortSource: string; requestedModel?: string; requestedEffort?: string; capabilityClampedFrom?: string };
   title: string;
   conversationId?: string | null;
   conversationTitle?: string | null;
-  mode: 'exec' | 'review';
+  mode: 'exec' | 'review' | 'compact';
   model: string;
   reasoningEffort: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
   sandbox: 'workspace-write' | 'read-only';
@@ -152,6 +154,19 @@ interface RunSummary {
   eventCount: number;
   commandCount: number;
   filesChanged: Array<{ path: string; kind: string }>;
+  context: {
+    usedTokens: number;
+    windowTokens: number;
+    usedPercent: number;
+    remainingTokens: number;
+    status: 'normal' | 'warn' | 'critical';
+    source: 'rollout' | 'app_server' | 'estimate';
+    compactionCount: number;
+    lastCompactedAt: number | null;
+    beforeCompactTokens?: number;
+    afterCompactTokens?: number;
+    updatedAt: number;
+  } | null;
   usage: {
     input_tokens?: number;
     cached_input_tokens?: number;
@@ -214,6 +229,8 @@ Stdio JSON-RPC 2.0 MCP server supporting:
   6. `app_kill_run` (`_meta: { ui: { visibility: ["app"] } }`).
   7. `app_clear_finished` (`_meta: { ui: { visibility: ["app"] } }`).
   8. `app_get_settings` and `app_update_settings` are app-only. Both return `{ settings, localConfig, availableModels, effectivePreview }`. The update accepts a partial object with `model`, `reasoning_effort`, `service_tier` and `policy_mode`. Both the update and `codex_start` accept optional `service_tier` values `auto`, `default`, `standard`, `priority`, `fast` and `ultrafast`. Invalid arguments return RPC error `-32602` before saving settings or starting a child.
+  9. `codex_compact` accepts `thread_id` or a `run_id` with a persistent Codex thread, plus optional `cwd`, `conversation_id`, `conversation_title` and `wait_timeout_ms`. It inherits missing dispatch metadata from the latest run on that thread. The default wait is 120 s, capped at 150 s. Zero returns `{ action: 'compacting', activeRunId, threadId, run }` immediately. A positive wait returns `{ action: 'compacted', activeRunId, threadId, timedOutWaiting, run, context }`. Check `timedOutWaiting` and `run.status` for the actual outcome. Continue a timed-out wait with `codex_wait`.
+  10. `app_compact_thread` is app-only, accepts the same target IDs, starts compaction asynchronously and returns the immediate result above. Either tool rejects a missing or invalid target with RPC error `-32602`. A running turn, including a live external CLI turn or compaction, returns a tool error with `isError: true` and `structuredContent: { run: null, errorCode: 'THREAD_BUSY' }`. A finished external thread can be compacted.
 - `effectivePreview.serviceTier` is the speed of a new exec with automatic arguments. The `settingsSummary` in `app_get_state` and `codex_start` distinguishes the stored `serviceTier` from `effectiveServiceTier`. Start and wait headers report the actual run’s model, effort and `speed=<tier>` and disclose applied policy or model limits.
 - Size safety: `structuredContent` returned from `codex_start` MUST stay compact (< 256 KiB, well under Antigravity's 1 MiB trajectory cap).
 
@@ -233,6 +250,8 @@ Stdio JSON-RPC 2.0 MCP server supporting:
 
 ### 3.7 Implementation choices
 
+- Native compaction uses the installed Codex app-server over stdio on all supported platforms. The bridge uses the upstream lifecycle and the monitor’s existing MCP Apps SDK for host reminders. Both upstream projects publish protocol implementations and tests. [App-server protocol and setup](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md) · [Native compaction tests](https://github.com/openai/codex/blob/main/codex-rs/app-server/tests/suite/v2/compaction.rs) · [MCP Apps context-update examples](https://github.com/modelcontextprotocol/ext-apps/blob/main/src/app.examples.ts)
+
 - Reuse the installed Apache-2.0 Codex CLI for session storage, resume and speed selection. Its [exec parser](https://github.com/openai/codex/blob/main/codex-rs/exec/src/cli.rs) accepts config overrides, and its [model catalog types](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/openai_models.rs) supply per-model tier descriptions. The bridge reads three top-level TOML scalars. A [general TOML parser](https://github.com/iarna/iarna-toml/blob/latest/lib/toml-parser.js) would add runtime modules. The MIT-licensed [AI SDK Codex CLI provider](https://github.com/ben-vargas/ai-sdk-provider-codex-cli/blob/main/package.json) is an ESM provider with AI SDK dependencies and a Node 22 minimum. The existing CommonJS runner can pass the same override on Node 20 without that dependency.
 - Use Node's built-in timers and filesystem APIs in the CommonJS server. The Windows rename fallback in graceful-fs is asynchronous and expects an absent destination. The bridge publishes replacements synchronously with bounded retries. [Node timers](https://github.com/nodejs/node/blob/main/lib/timers.js) · [graceful-fs rename implementation](https://github.com/isaacs/node-graceful-fs/blob/main/polyfills.js)
 - Reviewed MIT-licensed node-tail 2.2.6, which attaches a Tail instance to a known file. The bridge needs discovery across date directories, shared byte budgets and session ownership, so it uses Node filesystem primitives and the existing event schema. [node-tail documentation](https://github.com/lucagrulla/node-tail) · [implementation](https://github.com/lucagrulla/node-tail/blob/master/src/tail.js)
@@ -242,6 +261,20 @@ Stdio JSON-RPC 2.0 MCP server supporting:
 - The ISC-licensed lru-cache package supplies general eviction policies. A native insertion-ordered Set lets RunStore tie eviction to durable snapshot publication without adding a server dependency. The MIT-licensed path-browserify package implements POSIX paths. The workspace helper also handles Windows drive and UNC paths in the browser. [lru-cache implementation](https://github.com/isaacs/node-lru-cache/blob/main/src/index.ts) · [path-browserify](https://github.com/browserify/path-browserify)
 
 ---
+
+### 3.8 Context measurements and native compaction · 上下文统计与原生压缩
+
+The model catalog exposes raw `contextWindow`, `effectiveContextWindowPercent` (default 95), `effectiveContextWindow` (rounded down) and optional `autoCompactTokenLimit`. For a snapshot of current occupancy, read the **last** token usage in the rollout or native app-server notification. The reported model context window takes precedence over the catalog’s effective window. An exec completion can estimate occupancy from that turn’s input plus output. Older snapshots and unknown windows can have `context: null`.
+
+Rollouts for bridge-owned threads supply only telemetry. External CLI rollouts also supply timeline events. The raw `compacted` marker and its matching `ContextCompaction` completion represent one compaction. Persistent exec runs refresh from disk at completion, and waits and compactions can read the latest thread measurement directly, independently of watcher polling.
+
+Historical runs retain their own measurements. When compaction succeeds before a fresh token count is available, the meter shows a pending reading. An ephemeral run can show estimated pressure and recommend a fresh thread. Manual compaction and same-thread reminders require a persistent target.
+
+`startCodexCompact` starts `codex app-server --listen stdio://`, initializes the connection, resumes the target with `excludeTurns: true`, and calls `thread/compact/start`. Its read-only bridge run groups immediately with the same thread. The client matches replies by ID and notifications by method, tracks compaction items and token updates, and finalizes on `turn/completed`. The native timeout defaults to 180 s (5–600 s). Cancellation, failure and timeout terminate the child. When readings exist, the final event and reply report before/after occupancy.
+
+`codex_wait` and per-run `codex_status` return `context` and nullable `contextAdvisory`. The text surfaces `CONTEXT_WARNING` at 70% and `CONTEXT_CRITICAL` at 85%, using usage rounded to one decimal place and capped at 100%. Resumed `codex_start` also surfaces existing pressure. After compaction, resume the same Codex thread ID.
+
+面板在执行记录上方显示上下文用量。达到 70% 时显示“建议压缩”，达到 85% 时显示“即将占满 · 优先压缩”。侧栏和运行卡片同步标注高占用线程。宿主支持时，“提醒 Gemini”将提示写入下一轮模型上下文。“压缩上下文”通过 `app_compact_thread` 发起原生压缩，待当前轮次结束后可用。Gemini 也可调用 `codex_compact`，完成后用原 `thread_id` 续接。导出的 Markdown 包含每轮可用的上下文读数。
 
 ## 4. Verification & Acceptance Criteria
 

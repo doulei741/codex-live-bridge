@@ -2,12 +2,35 @@
 
 const assert = require('node:assert/strict');
 const path = require('node:path');
+const fs = require('node:fs');
+const os = require('node:os');
+const { chromium } = require(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core');
 const { dispatch } = require('../../src/mcp-server');
 const { RunStore } = require('../../src/run-store');
 
 const filePath = 'src/first file#1.ts';
 const command = '"C:\\Program Files\\PowerShell\\7\\pwsh.exe" -Command "npm test"';
 const output = Array.from({ length: 120 }, (_, i) => 'Output line ' + i).join('\n');
+
+async function launchBrowser() {
+  const paths = {
+    win32: [
+      path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft/Edge/Application/msedge.exe'),
+      path.join(process.env.ProgramFiles || '', 'Google/Chrome/Application/chrome.exe'),
+    ],
+    darwin: ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Chromium.app/Contents/MacOS/Chromium'],
+    linux: ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/opt/google/chrome/chrome'],
+  };
+  const installed = [chromium.executablePath(), ...(paths[process.platform] || [])];
+  const executablePath = process.env.BROWSER_EXECUTABLE || installed.find(file => fs.existsSync(file));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-browser-'));
+  Object.assign(process.env, { HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, '.codex'),
+    CODEX_BRIDGE_DATA_DIR: path.join(home, 'data'), XDG_CONFIG_HOME: path.join(home, 'config'),
+    XDG_CACHE_HOME: path.join(home, 'cache') });
+  fs.mkdirSync(process.env.CODEX_HOME);
+  fs.copyFileSync(path.join(__dirname, 'fixtures', 'models_cache.json'), path.join(process.env.CODEX_HOME, 'models_cache.json'));
+  return chromium.launch({ executablePath });
+}
 
 // Runs in the parent frame. Hold polling responses until the test chooses their
 // delivery order, including responses a host had queued before cancellation.
@@ -127,4 +150,4 @@ async function openMonitor(t, browser, capabilities = {}, { multi = false, initi
   return { page, panel, live, first, previous, store, updateCommand, nextPoll, deliver, call };
 }
 
-module.exports = { openMonitor, filePath, command, output };
+module.exports = { launchBrowser, openMonitor, filePath, command, output };

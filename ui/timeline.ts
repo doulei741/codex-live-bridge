@@ -1,4 +1,5 @@
 import { eventFilters, formatItemDuration, prettifyCommand, renderMarkdown, updateOutputText, trimExpiredRows } from './ui-utils.js';
+import { compact } from '../src/usage.js';
 
 export interface TimelineEvent {
   seq: number;
@@ -43,6 +44,7 @@ type Context = {
   changed: () => void;
 };
 type Run = {
+  mode?: string;
   status: string; durationMs: number; startedAt: number; finishedAt: number | null; commandCount: number;
   activityPreview?: string; filesChanged: {path: string; kind: string}[]; finalOutput?: string; error?: string | null;
 };
@@ -94,7 +96,7 @@ export class Timeline {
   }
   get isOpen() {
     return this.manualOpen ?? (!!this.query || this.filter !== 'all' || this.run.status === 'running' ||
-      (this.latest && !this.run.finalOutput && !!(this.run.commandCount || this.run.filesChanged.length)));
+      (this.latest && (this.run.mode === 'compact' || (!this.run.finalOutput && !!(this.run.commandCount || this.run.filesChanged.length)))));
   }
   private commandOpen(row: Row) {
     return row.expanded ?? this.allExpanded ?? (row.event.status === 'in_progress' || row.filters.includes('error'));
@@ -139,6 +141,12 @@ export class Timeline {
     if (row.event.kind === 'reasoning') keys.push('thought');
     for (const key of keys) this.counts.set(key, (this.counts.get(key) || 0) + delta);
   }
+  private rowKey(event: TimelineEvent) {
+    // A dedicated compaction turn has one operation. Its first bridge event
+    // can arrive before the app-server assigns the native item ID.
+    return this.run.mode === 'compact' && event.kind === 'context_compaction'
+      ? 'compact-turn' : event.itemId || 'seq-' + event.seq;
+  }
   update(run: Run, latest: boolean, events: TimelineEvent[], floor = 0) {
     const previousOpen = this.isOpen;
     this.run = run;
@@ -146,7 +154,7 @@ export class Timeline {
     let messagesChanged = false;
     for (const event of events) {
       if (['run_started', 'thread_started', 'turn_started', 'turn_completed', 'run_finished'].includes(event.kind)) continue;
-      const key = event.itemId || 'seq-' + event.seq;
+      const key = this.rowKey(event);
       let row = this.rows.get(key);
       if (row) {
         if (row.event.seq >= event.seq) continue;
@@ -168,7 +176,7 @@ export class Timeline {
     }
     trimExpiredRows(this.sequence, floor, (row: Row) => {
       this.account(row, -1);
-      this.rows.delete(row.event.itemId || 'seq-' + row.event.seq);
+      this.rows.delete(this.rowKey(row.event));
       this.live.delete(row);
       row.node?.remove();
       if (row.event.kind === 'agent_message') messagesChanged = true;
@@ -239,7 +247,7 @@ export class Timeline {
     }
     const head = element('div', 'step-head');
     const label = element('span', 'step-summary');
-    const names: Record<string, string> = {file_change: '改动', reasoning: '思考', tool_call: '工具', web_search: '搜索', todo_list: '计划'};
+    const names: Record<string, string> = {file_change: '改动', reasoning: '思考', tool_call: '工具', web_search: '搜索', todo_list: '计划', context_compaction: '压缩'};
     head.append(element('span', 'step-tag', names[event.kind] || (data.level === 'error' ? '错误' : '日志')), label);
     row.node!.replaceChildren(head);
     if (event.kind === 'reasoning') {
@@ -256,6 +264,13 @@ export class Timeline {
         }
       });
       row.node!.replaceChildren(details);
+    } else if (event.kind === 'context_compaction') {
+      const { beforeTokens, afterTokens, savedTokens } = data;
+      if (beforeTokens != null && afterTokens != null) {
+        setText(label, `${compact(beforeTokens)} → ${compact(afterTokens)} (已释放 ${compact(savedTokens ?? Math.max(0, beforeTokens - afterTokens))})`);
+      } else {
+        setText(label, event.status === 'completed' ? '上下文压缩完成' : this.run.status === 'running' ? '正在压缩上下文…' : '压缩已停止');
+      }
     } else if (event.kind === 'file_change') {
       const changes = data.changes || [];
       setText(label, changes.length + ' 个文件');

@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
-const { SettingsStore, readAvailableModels } = require('../src/settings-store');
+const { SettingsStore, readAvailableModels, resolveModelContextWindow } = require('../src/settings-store');
 const { resolveExecutionConfig, startCodexRun } = require('../src/codex-runner');
 
 function fixture(t) {
@@ -15,6 +15,30 @@ function fixture(t) {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
+
+test('catalog normalizes context limits and resolves cache and offline windows', t => {
+  const dir = fixture(t);
+  const offline = readAvailableModels(dir);
+  assert.deepEqual(offline.map(m => [m.contextWindow, m.effectiveContextWindowPercent, m.effectiveContextWindow]), [
+    [272000, 95, 258400], [500000, 95, 475000], [500000, 95, 475000], [272000, 95, 258400],
+  ]);
+  fs.writeFileSync(path.join(dir, 'models_cache.json'), JSON.stringify({ models: [
+    { slug: 'large', context_window: 272000, effective_context_window_percent: 95, auto_compact_token_limit: 200000 },
+    { slug: 'decimal', context_window: 321, effective_context_window_percent: 90.5,
+      auto_compact_token_limit: -10, model_auto_compact_token_limit: 222 },
+    { slug: 'default', context_window: 1000, effective_context_window_percent: 101 },
+    { slug: 'invalid', context_window: 1.5, auto_compact_token_limit: 2 ** 53 },
+  ] }));
+  const models = readAvailableModels(dir);
+  assert.deepEqual(resolveModelContextWindow('large', models), {
+    contextWindow: 272000, effectiveContextWindow: 258400, autoCompactTokenLimit: 200000,
+  });
+  assert.equal(models[1].effectiveContextWindow, 290);
+  assert.equal(models[1].autoCompactTokenLimit, 222);
+  assert.equal(models[2].effectiveContextWindowPercent, 95);
+  assert.equal(resolveModelContextWindow('invalid', models), null);
+  assert.equal(resolveModelContextWindow('unknown', models), null);
+});
 
 test('catalog reads the Codex cache in either shape, normalizes supported levels and falls back on invalid data', t => {
   const dir = fixture(t);

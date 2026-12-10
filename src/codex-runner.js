@@ -1,12 +1,15 @@
 'use strict';
 
 const { execFile, spawn } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { StringDecoder } = require('node:string_decoder');
 const { parseCodexLine, systemLog, truncateText, TEXT_LIMIT } = require('./event-parser');
-const { EFFORTS, SERVICE_TIERS, normalizeServiceTier, fileStamp, readAvailableModels } = require('./settings-store');
+const { EFFORTS, SERVICE_TIERS, normalizeServiceTier, fileStamp, readAvailableModels, withWriteLock } = require('./settings-store');
+const { computeContextTelemetry, reconcileRolloutContext } = require('./usage');
+const { readThreadRolloutContext, writerIsActive } = require('./external-session-watcher');
 
 const activeRuns = new Map();
 
@@ -284,20 +287,50 @@ function deriveTitle(prompt, mode) {
   return firstLine.length > 72 ? `${firstLine.slice(0, 71)}…` : firstLine;
 }
 
+function spawnCodex(binary, args, cwd, codexHome, spawnImpl) {
+  const options = { cwd, windowsHide: true, detached: process.platform !== 'win32',
+    ...(codexHome && { env: { ...process.env, CODEX_HOME: path.resolve(codexHome) } }) };
+  // Launch JS overrides via Node so fixtures work without a shebang on Windows.
+  return /\.[cm]?js$/i.test(binary)
+    ? spawnImpl(process.execPath, [path.resolve(binary), ...args], options)
+    : spawnImpl(binary, args, options);
+}
+
+// Multiple Gemini windows can share the snapshot directory. Publish the run
+// reservation before releasing the per-thread lock so both writers see it.
+function admitThreadRun(runStore, threadId, mode, codexHome, create) {
+  if (!threadId) return create();
+  function checkAndCreate() {
+    runStore.sync();
+    const compact = mode === 'compact';
+    if (runStore.hasActiveRunForThread(threadId, compact ? undefined : 'compact') ||
+        (compact && writerIsActive(codexHome, threadId))) {
+      const message = compact ? 'Thread already has a running turn. Wait for it to finish or stop it before compacting.'
+        : 'Context compaction is running. Wait for it to finish before resuming.';
+      throw Object.assign(new Error(message), { code: 'THREAD_BUSY' });
+    }
+    return create();
+  }
+  if (!runStore.dataDir) return checkAndCreate();
+  const key = createHash('sha256').update(threadId).digest('hex');
+  return withWriteLock(path.join(runStore.dataDir, 'thread-' + key), checkAndCreate);
+}
+
 function startCodexRun({
   runStore, prompt, cwd = process.cwd(), title, mode = 'exec',
   model, reasoningEffort, serviceTier, sandbox, resumeThreadId, conversationId, conversationTitle,
   ephemeral = false, skipGitRepoCheck = true, timeoutMs,
-  spawnImpl = spawn, codexBinOverride, settings, localConfig, availableModels,
+  spawnImpl = spawn, codexBinOverride, codexHome, settings, localConfig, availableModels,
 }) {
   mode = mode === 'review' ? 'review' : 'exec';
   if (resumeThreadId !== undefined && !isValidResumeThreadId(resumeThreadId)) {
     throw new TypeError('Invalid resume_thread_id');
   }
   const resumedFromThreadId = resumeThreadId?.trim() || null;
+  availableModels ??= readAvailableModels(codexHome);
   const resolved = resolveExecutionConfig({
     requestedModel: model, requestedEffort: reasoningEffort, requestedServiceTier: serviceTier, mode, settings,
-    localConfig: localConfig ?? readLocalCodexConfig(), availableModels: availableModels ?? readAvailableModels(),
+    localConfig: localConfig ?? readLocalCodexConfig(codexHome), availableModels,
   });
   if (resolved.configError) {
     throw Object.assign(new TypeError(resolved.configError), { code: resolved.configErrorCode || 'UNSUPPORTED_EFFORT' });
@@ -306,11 +339,11 @@ function startCodexRun({
   sandbox = mode === 'review' || sandbox === 'read-only' ? 'read-only' : 'workspace-write';
   timeoutMs = Number.isFinite(timeoutMs) ? Math.max(5_000, Math.min(1_800_000, timeoutMs)) : 600_000;
   cwd = path.resolve(cwd);
-  const run = runStore.createRun({
+  const run = admitThreadRun(runStore, resumedFromThreadId, mode, codexHome, () => runStore.createRun({
     prompt, cwd, title: title?.trim() || deriveTitle(prompt, mode),
     mode, model, reasoningEffort, serviceTier, configSource: resolved.configSource, sandbox, resumedFromThreadId,
-    conversationId, conversationTitle,
-  });
+    conversationId, conversationTitle, availableModels, ephemeral,
+  }));
   const { runId } = run;
   let child;
   let outDir;
@@ -346,13 +379,17 @@ function startCodexRun({
     activeRuns.delete(runId);
     flushStdout?.();
     flushStderr?.();
-    let { finalOutput } = runStore.getRun(runId);
+    let { finalOutput, threadId } = runStore.getRun(runId);
     if (!finalOutput && outFile) {
       try {
         finalOutput = truncateText(fs.readFileSync(outFile, 'utf8'));
       } catch (readError) {
         if (readError.code !== 'ENOENT') process.stderr.write(`Could not read Codex output: ${readError.message}\n`);
       }
+    }
+    if (threadId && !ephemeral) {
+      const context = readThreadRolloutContext(threadId, { codexHome, model, availableModels });
+      if (context) runStore.updateRunContext(runId, context);
     }
     runStore.finishRun(runId, {
       status, exitCode, finalOutput, stderr: truncateText(stderr, TEXT_LIMIT, stderrLength),
@@ -380,12 +417,7 @@ function startCodexRun({
     if (ephemeral) args.push('--ephemeral');
     if (resumedFromThreadId) args.push(resumedFromThreadId);
     args.push('-');
-    const binary = codexBinOverride || resolveCodexBinary();
-    // A JS override is launched with Node so fixtures also work without a shebang on Windows.
-    const options = { cwd, windowsHide: true, detached: process.platform !== 'win32' };
-    child = /\.[cm]?js$/i.test(binary)
-      ? spawnImpl(process.execPath, [path.resolve(binary), ...args], options)
-      : spawnImpl(binary, args, options);
+    child = spawnCodex(codexBinOverride || resolveCodexBinary(), args, cwd, codexHome, spawnImpl);
   } catch (error) {
     finish('failed', null, error.message);
     cleanup();
@@ -421,10 +453,188 @@ function startCodexRun({
   return runStore.getRun(runId) || run;
 }
 
+function startCodexCompact({
+  runStore, threadId, cwd = process.cwd(), title, trigger = 'manual', model, reasoningEffort, serviceTier,
+  conversationId, conversationTitle, timeoutMs = 180_000, spawnImpl = spawn, codexBinOverride,
+  codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), settings, localConfig, availableModels,
+}) {
+  if (!isValidResumeThreadId(threadId)) throw new TypeError('Invalid thread_id');
+  threadId = threadId.trim();
+  availableModels ??= readAvailableModels(codexHome);
+  const defaults = resolveExecutionConfig({ settings, localConfig: localConfig ?? readLocalCodexConfig(codexHome),
+    requestedModel: model, requestedEffort: reasoningEffort, requestedServiceTier: serviceTier, availableModels });
+  cwd = path.resolve(cwd);
+  let latest;
+  const { runId } = admitThreadRun(runStore, threadId, 'compact', codexHome, () => {
+    latest = runStore.findLatestRunByThread(threadId, { persistentOnly: true });
+    if (!latest && runStore.findLatestRunByThread(threadId)?.ephemeral) {
+      throw new TypeError('This ephemeral Codex session has no persistent thread');
+    }
+    model = latest?.model || defaults.model;
+    reasoningEffort = latest?.reasoningEffort || defaults.reasoningEffort;
+    serviceTier = selectedTier(latest?.serviceTier) || defaults.serviceTier;
+    return runStore.createRun({
+      mode: 'compact', sandbox: 'read-only', resumedFromThreadId: threadId, cwd,
+      model, reasoningEffort, serviceTier, conversationId, conversationTitle,
+      title: title?.trim() || (trigger === 'gemini' ? 'Gemini 触发上下文压缩' : '手动压缩上下文'),
+      prompt: trigger === 'gemini' ? 'Gemini 请求执行原生 Codex 上下文压缩（/compact）'
+        : '用户在 Codex Live 手动触发原生上下文压缩（/compact）',
+    });
+  });
+  const readRollout = () => readThreadRolloutContext(threadId, { codexHome, model, availableModels });
+  const initialRollout = readRollout();
+  // The previous compaction may have finished over stdio before its rollout was flushed.
+  const before = reconcileRolloutContext(latest?.context, initialRollout, latest ?? {});
+  const emit = (kind, data = {}, details = {}) => runStore.addEvent(runId, { kind, data, ...details });
+  emit('thread_started', { threadId });
+  if (before) runStore.updateRunContext(runId, before);
+
+  let child, timer, itemId, observedUsage;
+  let compactedObserved = false;
+  let settled = false;
+  let requestId = 1;
+  let stderr = '';
+
+  function finish(status, exitCode, error, finalOutput) {
+    if (settled) return false;
+    settled = true;
+    clearTimeout(timer);
+    activeRuns.delete(runId);
+    try {
+      runStore.finishRun(runId, { status, exitCode, error, finalOutput, stderr });
+    } finally {
+      if (child) {
+        child.stdin.end();
+        terminateChild(child);
+      }
+    }
+    return true;
+  }
+
+  function send(method, params, id) {
+    if (settled) return;
+    try {
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+    } catch (error) {
+      finish('failed', null, error.message);
+    }
+  }
+
+  function complete() {
+    const rollout = readRollout();
+    const fresh = rollout && (!initialRollout || rollout.updatedAt > initialRollout.updatedAt ||
+      rollout.usedTokens !== initialRollout.usedTokens || rollout.windowTokens !== initialRollout.windowTokens);
+    const sample = fresh ? rollout : observedUsage;
+    const after = sample && computeContextTelemetry({ ...sample,
+      beforeCompactTokens: before?.usedTokens ?? null, afterCompactTokens: sample.usedTokens,
+      compactionCount: Math.max((before?.compactionCount || 0) + 1, rollout?.compactionCount || 1),
+      lastCompactedAt: Date.now(), updatedAt: Date.now() });
+    const data = {
+      beforeTokens: before?.usedTokens ?? null, beforePercent: before?.usedPercent ?? null,
+      afterTokens: after?.usedTokens ?? null, afterPercent: after?.usedPercent ?? null,
+      windowTokens: after?.windowTokens ?? before?.windowTokens ?? null,
+      savedTokens: before && after ? Math.max(0, before.usedTokens - after.usedTokens) : null,
+    };
+    emit('context_compaction', data, { itemId, status: 'completed' });
+    const change = before && after
+      ? `: ${before.usedTokens.toLocaleString('en-US')} (${before.usedPercent}%) → ${after.usedTokens.toLocaleString('en-US')} (${after.usedPercent}%) tokens`
+      : '';
+    runStore.updateRunContext(runId, after || null);
+    finish('completed', 0, null, `Context compacted${change}. Continue by resuming thread ${threadId}.`);
+  }
+
+  function onMessage(line) {
+    if (settled || !line.trim()) return;
+    let msg;
+    try { msg = JSON.parse(line); } catch { emit('system_log', systemLog(line).data); return; }
+    if (!msg || typeof msg !== 'object') return;
+    if (typeof msg.method !== 'string') {
+      if (msg.error && [1, 2, 3].includes(msg.id)) {
+        finish('failed', null, msg.error.message || 'Compaction failed');
+      } else if (msg.id === requestId && Object.hasOwn(msg, 'result')) {
+        if (requestId === 1) {
+          requestId = 2;
+          send('initialized', {});
+          send('thread/resume', { threadId, cwd, excludeTurns: true, ...(model && { model }),
+            ...(serviceTier && { serviceTier }) }, 2);
+        } else if (requestId === 2) {
+          requestId = 3;
+          emit('turn_started');
+          emit('context_compaction', {}, { status: 'in_progress' });
+          send('thread/compact/start', { threadId }, 3);
+        }
+      }
+      return;
+    }
+    const p = msg.params || {};
+    if (p.threadId && p.threadId !== threadId) return;
+    if (msg.method === 'error' && p.willRetry === false) {
+      finish('failed', null, p.error?.message || p.message || 'Compaction failed');
+      return;
+    }
+    if (requestId < 3) return; // Ignore resume-time snapshots from earlier turns.
+    switch (msg.method) {
+      case 'item/started':
+      case 'item/completed':
+        if (p.item?.type === 'contextCompaction') {
+          itemId = p.item.id;
+          emit('context_compaction', {}, { itemId, status: msg.method === 'item/started' ? 'in_progress' : 'completed' });
+        }
+        break;
+      case 'thread/tokenUsage/updated': {
+        const last = p.tokenUsage?.last;
+        if (!last) break;
+        const context = computeContextTelemetry({ usedTokens: last.totalTokens ?? (last.inputTokens + last.outputTokens),
+          windowTokens: p.tokenUsage.modelContextWindow, source: 'app_server' });
+        if (context) observedUsage = context;
+        break;
+      }
+      case 'thread/compacted':
+        compactedObserved = true;
+        break;
+      case 'turn/completed':
+        if (['failed', 'interrupted'].includes(p.turn?.status)) {
+          finish('failed', null, p.turn.error?.message || 'Compaction failed');
+        } else {
+          complete();
+        }
+        break;
+    }
+  }
+
+  try {
+    child = spawnCodex(codexBinOverride || resolveCodexBinary(), ['app-server', '--listen', 'stdio://'],
+      cwd, codexHome, spawnImpl);
+    const flushStdout = lineBuffer(child.stdout, onMessage);
+    const flushStderr = lineBuffer(child.stderr, line => {
+      if (settled || !line.trim()) return;
+      stderr += (stderr ? '\n' + line : line).slice(0, TEXT_LIMIT - stderr.length);
+      runStore.addEvent(runId, systemLog(line));
+    });
+    child.stdin.on('error', error => finish('failed', null, error.message));
+    child.once('error', error => finish('failed', null, error.message));
+    child.once('close', (code, signal) => {
+      flushStdout();
+      flushStderr();
+      const message = compactedObserved ? 'Compaction ended before turn/completed' : 'App-server exited before compaction completed';
+      finish('failed', code, `${message} (${signal || code})`);
+    });
+    activeRuns.set(runId, () => finish('killed', null, 'Run was stopped'));
+    const timeout = Number.isFinite(timeoutMs) ? Math.max(5000, Math.min(600000, timeoutMs)) : 180000;
+    timer = setTimeout(() => finish('timed_out', null, `Compaction timed out after ${timeout} ms`), timeout);
+    timer.unref();
+    send('initialize', { clientInfo: { name: 'codex-bridge', version: '2.1.0' } }, 1);
+  } catch (error) {
+    finish('failed', null, error.message);
+  }
+  return runStore.getRun(runId);
+}
+
 function killRun(runId) {
   return activeRuns.get(runId)?.() ?? false;
 }
 
 module.exports = {
-  resolveCodexBinary, clampReasoningEffort, readLocalCodexConfig, resolveExecutionConfig, isValidResumeThreadId, startCodexRun, killRun, terminateChild,
+  resolveCodexBinary, clampReasoningEffort, readLocalCodexConfig, resolveExecutionConfig, isValidResumeThreadId,
+  startCodexRun, startCodexCompact, killRun, terminateChild,
 };

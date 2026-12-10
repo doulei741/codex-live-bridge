@@ -5,13 +5,14 @@ const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { extractChangedFiles } = require('./event-parser');
 const { FILE_LOCK_ERRORS, publishSnapshot, retryFileLock } = require('./atomic-json');
-const { withWriteLock } = require('./settings-store');
+const { withWriteLock, resolveModelContextWindow } = require('./settings-store');
+const { computeContextTelemetry, reconcileRolloutContext } = require('./usage');
 
 const MAX_EVENTS = 2_000;
 const MAX_RUNS = 50;
 const HOT_RUN_CACHE_SIZE = 6;
 const ACTIVITY = { agent_message: 'GPT 回复中', reasoning: '思考中', file_change: '更新文件',
-  turn_started: '开始执行', run_started: '启动 Codex' };
+  turn_started: '开始执行', run_started: '启动 Codex', context_compaction: '压缩上下文中' };
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'killed', 'timed_out']);
 const SNAPSHOT_NAME = /^([\da-f-]{36}|ext-[\w-]{1,128})\.json(?:\.([\da-f-]{36})\.tmp)?$/i;
 
@@ -83,8 +84,9 @@ class RunStore {
   #pendingSync;
   #closed = false;
 
-  constructor({ dataDir, syncIntervalMs = 750 } = {}) {
+  constructor({ dataDir, syncIntervalMs = 750, availableModels } = {}) {
     this.dataDir = dataDir;
+    this.availableModels = availableModels;
     if (!dataDir) return;
     this.#runsDir = path.join(dataDir, 'runs');
     fs.mkdirSync(this.#runsDir, { recursive: true });
@@ -163,7 +165,7 @@ class RunStore {
       if (match[2]) entry.staged.add(filePath);
       // A rename can leave a newer complete snapshot staged beside its older target.
       if (existing && saved.run.eventCount < existing.run.eventCount) continue;
-      entry.run = { conversationId: null, conversationTitle: null, ...saved.run,
+      entry.run = { conversationId: null, conversationTitle: null, context: null, ...saved.run,
         source: external ? 'external' : 'bridge', resumedFromThreadId: saved.run.resumedFromThreadId ?? null };
       entry.recovered = false;
       entry.events = saved.events.slice(-MAX_EVENTS);
@@ -247,7 +249,7 @@ class RunStore {
   hasBridgeThread(threadId, external) {
     if (!threadId) return false;
     for (const { run } of this.#runs.values()) {
-      if (run.source !== 'bridge') continue;
+      if (run.source !== 'bridge' || run.ephemeral) continue;
       const resumed = run.resumedFromThreadId === threadId;
       if (run.threadId !== threadId && !(resumed && (run.threadId || run.status === 'running'))) continue;
       // A CLI turn that finished before its first bridge resume is part of the
@@ -259,7 +261,56 @@ class RunStore {
     return false;
   }
 
+  #latestThreadEntry(threadId, { bridgeOnly = false, persistentOnly = false } = {}) {
+    if (!threadId) return;
+    return this.#newestFirst().find(({ run }) => (!bridgeOnly || run.source === 'bridge') && (!persistentOnly || !run.ephemeral) &&
+      (run.threadId === threadId || (!run.threadId && run.status === 'running' && run.resumedFromThreadId === threadId)));
+  }
+
+  findLatestRunByThread(threadId, { persistentOnly = false } = {}) {
+    const entry = this.#latestThreadEntry(threadId, { persistentOnly });
+    return entry ? this.getRun(entry.run.runId) : null;
+  }
+
+  hasActiveRunForThread(threadId, mode) {
+    if (!threadId) return false;
+    for (const { run } of this.#runs.values()) {
+      if (run.status === 'running' && (!mode || run.mode === mode) &&
+        (run.threadId === threadId || run.resumedFromThreadId === threadId)) return true;
+    }
+    return false;
+  }
+
+  updateThreadContext(threadId, context) {
+    const entry = this.#latestThreadEntry(threadId, { bridgeOnly: true, persistentOnly: true });
+    return entry ? this.updateRunContext(entry.run.runId, context) : false;
+  }
+
+  updateRunContext(runId, context) {
+    const entry = this.#runs.get(runId);
+    if (!entry) return false;
+    const { run } = entry;
+    const previous = run.context;
+    if (context?.source === 'rollout') context = reconcileRolloutContext(previous, context, run);
+    const keys = ['usedTokens', 'windowTokens', 'compactionCount', 'status', 'source'];
+    const changed = keys.some(key => previous?.[key] !== context?.[key]);
+    if (!changed && (!context || ['updatedAt', 'lastCompactedAt', 'beforeCompactTokens', 'afterCompactTokens']
+      .every(key => previous?.[key] === context[key]))) return false;
+    // A cold entry needs its timeline restored before publishing another complete snapshot.
+    const full = this.#read(runId);
+    if (!full) return false;
+    full.run.context = context ? { ...context } : null;
+    if (full.run.status === 'running') {
+      if (full.owned) this.#schedulePersist(full);
+    } else if (!full.recovered) {
+      this.#persist(full);
+    }
+    if (changed) this.notifyChange(runId);
+    return changed;
+  }
+
   #reconcileBridge(run) {
+    if (run.ephemeral) return;
     if (run.threadId) this.removeExternal(externalRunId(run.threadId));
     if (run.resumedFromThreadId && run.resumedFromThreadId !== run.threadId &&
         (run.threadId || run.status === 'running')) {
@@ -276,7 +327,7 @@ class RunStore {
     }
     if (this.hasBridgeThread(run.threadId, run)) return;
     const entry = this.#runs.get(run.runId) || newEntry(run, []);
-    entry.run = { ...run, source: 'external', externalReadOnly: true, filesChanged: [...run.filesChanged] };
+    entry.run = { context: null, ...run, source: 'external', externalReadOnly: true, filesChanged: [...run.filesChanged] };
     entry.events = events.slice(-MAX_EVENTS);
     entry.rollout = rollout;
     entry.run.activityPreview = activityPreview(entry.events.at(-1)) || entry.run.activityPreview;
@@ -340,13 +391,15 @@ class RunStore {
             const sameTail = order === 0 && entry.rollout && previous.rollout && previous.run.status === entry.run.status;
             if (order > 0 || sameTail) {
               const observedTier = entry.run.serviceTier;
+              const observedContext = entry.run.context;
               entry.run = previous.run;
               entry.events = previous.events;
               entry.rollout = previous.rollout;
               entry.currentSnapshot = target;
               // Replaying the identical rollout can fill a field missing from a legacy snapshot.
-              if (sameTail && !entry.run.serviceTier && observedTier) {
-                entry.run.serviceTier = observedTier;
+              if (sameTail && ((!entry.run.serviceTier && observedTier) || (!entry.run.context && observedContext))) {
+                entry.run.serviceTier ||= observedTier;
+                entry.run.context ||= observedContext;
                 this.#writeSnapshot(entry, target);
               }
               return;
@@ -480,21 +533,23 @@ class RunStore {
       durationMs: run.finishedAt === null ? Math.max(0, Date.now() - run.startedAt) : run.durationMs,
       filesChanged: run.filesChanged.map(change => ({ ...change })),
       usage: run.usage && { ...run.usage },
+      context: run.context ? { ...run.context } : null,
     };
   }
 
   createRun({ title, mode, model, reasoningEffort, serviceTier = '', sandbox, cwd, prompt, configSource, resumedFromThreadId = null,
-    conversationId, conversationTitle }) {
+    conversationId, conversationTitle, threadId = null, availableModels, ephemeral = false }) {
     const run = {
-      source: 'bridge', ...(configSource ? { configSource } : {}),
+      source: 'bridge', ...(configSource ? { configSource } : {}), ...(ephemeral && { ephemeral: true }),
       runId: randomUUID(), title, mode, model, reasoningEffort, serviceTier, sandbox, cwd,
       conversationId: conversationId?.trim() || null, conversationTitle: conversationTitle?.trim() || null,
-      status: 'running', threadId: null, resumedFromThreadId, startedAt: Date.now(), finishedAt: null,
+      status: 'running', threadId, resumedFromThreadId, startedAt: Date.now(), finishedAt: null,
       durationMs: 0, exitCode: null, eventCount: 0, commandCount: 0, filesChanged: [],
-      usage: null, prompt, finalOutput: '', stderr: '', error: null,
+      usage: null, context: null, prompt, finalOutput: '', stderr: '', error: null,
     };
     const entry = newEntry(run, []);
     entry.owned = true;
+    entry.availableModels = availableModels;
     this.#append(entry, { kind: 'run_started', status: 'in_progress', data: {} }, run.startedAt);
     this.#runs.set(run.runId, entry);
     this.#reconcileBridge(run);
@@ -513,9 +568,15 @@ class RunStore {
         run.threadId = typeof event.data.threadId === 'string' ? event.data.threadId : null;
         this.#reconcileBridge(run);
         break;
-      case 'turn_completed':
+      case 'turn_completed': {
         run.usage = event.data.usage;
+        if (run.usage && !['app_server', 'rollout'].includes(run.context?.source)) {
+          const window = resolveModelContextWindow(run.model, entry.availableModels ?? this.availableModels);
+          if (window) run.context = computeContextTelemetry({ source: 'estimate', windowTokens: window.effectiveContextWindow,
+            usedTokens: (run.usage.input_tokens || 0) + (run.usage.output_tokens || 0) });
+        }
         break;
+      }
       case 'agent_message':
         if (event.data.phase !== 'commentary') run.finalOutput = event.data.text;
         break;
@@ -534,11 +595,15 @@ class RunStore {
     }
     const appended = this.#append(entry, event);
     this.notifyChange(runId);
+    this.#schedulePersist(entry);
+    return appended;
+  }
+
+  #schedulePersist(entry) {
     if (this.#runsDir && !entry.flushTimer) {
       entry.flushTimer = setTimeout(() => this.#persist(entry), 100);
       entry.flushTimer.unref();
     }
-    return appended;
   }
 
   finishRun(runId, { status, exitCode = null, finalOutput, stderr, error = null }) {
@@ -606,7 +671,7 @@ class RunStore {
         error: 'Bridge server restarted while run was in progress',
       } : {};
       entry.recovered = recovered;
-      entry.run = { conversationId: null, conversationTitle: null, resumedFromThreadId: null,
+      entry.run = { conversationId: null, conversationTitle: null, resumedFromThreadId: null, context: null,
         ...saved.run, source: entry.run.source, ...lifecycle };
       entry.savedCount = entry.run.eventCount;
       entry.events = saved.events.slice(-MAX_EVENTS);

@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { groupThreads, groupWorkspaces, promptPreview } = require('../ui/threads');
+const { groupThreads, groupWorkspaces, contextTarget, promptPreview } = require('../ui/threads');
 const { prettifyCommand, buildThreadReport, fileUri } = require('../ui/ui-utils');
 const { PollLoop } = require('../ui/poll-loop');
 
@@ -10,6 +10,30 @@ function run(i, props = {}) {
   return { runId: 'r' + i, title: 'Task ' + i, cwd: '/projects/example', startedAt: i,
     status: 'completed', ...props };
 }
+
+test('a live card uses its active Codex session within a mixed Gemini conversation', () => {
+  const session = { conversationId: 'shared' };
+  const active = run(1, { ...session, threadId: 'A', status: 'running', context: { usedPercent: 89 } });
+  const finished = run(2, { ...session, threadId: 'B', context: { usedPercent: 12 } });
+  let [thread] = groupThreads([finished, active]);
+  assert.deepEqual(contextTarget(thread), { run: active, threadId: 'A', context: active.context });
+  const ephemeral = run(3, { ...session, threadId: 'temporary', ephemeral: true, context: { usedPercent: 92 } });
+  [thread] = groupThreads([ephemeral, finished]);
+  assert.deepEqual(contextTarget(thread), { run: ephemeral, threadId: null, context: ephemeral.context });
+});
+
+test('a successful compaction with no final count resets context until a new sample exists', () => {
+  const first = run(1, { threadId: 'A', context: { usedPercent: 89 } });
+  const compact = run(2, { threadId: 'A', mode: 'compact', context: null });
+  const resume = run(3, { threadId: 'A', status: 'running', context: null });
+  for (const turns of [[compact, first], [resume, compact, first]]) {
+    const [thread] = groupThreads(turns);
+    assert.equal(contextTarget(thread).context, null);
+    assert.equal(thread.turns[0].context.usedPercent, 89);
+  }
+  const [before] = groupThreads([resume, first]);
+  assert.equal(contextTarget(before).context, first.context);
+});
 
 test('conversation and resume links compose transitively regardless of arrival order', () => {
   const first = run(1, { cwd: 'C:\\dev\\bridge\\', conversationId: 'A', conversationTitle: 'Bridge' });

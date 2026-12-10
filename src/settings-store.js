@@ -13,9 +13,36 @@ const POLICY_MODES = Object.freeze(['enforce', 'cap', 'default']);
 const DEFAULTS = Object.freeze({ model: 'auto', reasoningEffort: 'auto', serviceTier: 'auto', policyMode: 'enforce', updatedAt: null });
 const fallbackModels = ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-astra']
   .map(slug => ({ slug, displayName: slug, efforts: EFFORTS,
+    ...contextMetadata({ context_window: slug.endsWith('-astra') ? 272000 : 500000 }),
     serviceTiers: slug === 'gpt-6.1-terra' ? ['default', 'priority'] : SERVICE_TIERS }));
 let modelCache;
 const sleep = new Int32Array(new SharedArrayBuffer(4));
+
+function positiveInteger(value) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+function contextMetadata(entry) {
+  const contextWindow = entry.context_window;
+  const percent = entry.effective_context_window_percent;
+  const effectiveContextWindowPercent = Number.isFinite(percent) && percent >= 1 && percent <= 100 ? percent : 95;
+  const autoCompactTokenLimit = [entry.auto_compact_token_limit, entry.model_auto_compact_token_limit].find(positiveInteger);
+  return {
+    ...(positiveInteger(contextWindow) && { contextWindow, effectiveContextWindowPercent,
+      effectiveContextWindow: Math.floor(contextWindow * effectiveContextWindowPercent / 100) }),
+    ...(autoCompactTokenLimit && { autoCompactTokenLimit }),
+  };
+}
+
+function resolveModelContextWindow(modelSlug, availableModels = readAvailableModels()) {
+  const entry = availableModels.find(model => model.slug === modelSlug);
+  const fallback = fallbackModels.find(model => model.slug === modelSlug);
+  const model = positiveInteger(entry?.contextWindow) ? entry : fallback;
+  if (!model) return null;
+  return { contextWindow: model.contextWindow, effectiveContextWindow: model.effectiveContextWindow ??
+    Math.floor(model.contextWindow * (model.effectiveContextWindowPercent ?? 95) / 100),
+    autoCompactTokenLimit: entry?.autoCompactTokenLimit ?? model.autoCompactTokenLimit };
+}
 
 function normalizeServiceTier(value) {
   if (value === 'standard') return 'default';
@@ -73,6 +100,7 @@ function readAvailableModels(codexHome = process.env.CODEX_HOME || path.join(os.
         slug, displayName: typeof displayName === 'string' && displayName.trim() || slug,
         efforts: EFFORTS.filter(effort => supported.includes(effort) || (effort === 'xhigh' && supported.includes('extra_high'))),
         ...modelTiers(entry),
+        ...contextMetadata(entry),
         ...(typeof entry.description === 'string' && entry.description ? { description: entry.description } : {}),
       });
     }
@@ -211,5 +239,5 @@ class SettingsStore {
 
 module.exports = {
   SettingsStore, readAvailableModels, EFFORTS, POLICY_MODES, SERVICE_TIERS, SERVICE_TIER_CHOICES, normalizeServiceTier,
-  withWriteLock, fileStamp,
+  withWriteLock, fileStamp, resolveModelContextWindow,
 };

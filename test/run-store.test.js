@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { PassThrough } = require('node:stream');
 const { RunStore, HOT_RUN_CACHE_SIZE } = require('../src/run-store');
+const { computeContextTelemetry } = require('../src/usage');
 const { clampReasoningEffort, resolveCodexBinary, startCodexRun, killRun } = require('../src/codex-runner');
 
 const runOptions = {
@@ -18,6 +19,51 @@ const runOptions = {
 function log(text) {
   return { kind: 'system_log', data: { level: 'info', text } };
 }
+
+test('context updates are isolated, persisted and only notify for meaningful changes', t => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-bridge-context-store-'));
+  const store = new RunStore({ dataDir, availableModels: [{ slug: 'test', contextWindow: 1000, effectiveContextWindow: 950 }] });
+  t.after(() => store.close());
+  const first = store.createRun({ ...runOptions, model: 'test', threadId: 'same' });
+  store.addEvent(first.runId, { kind: 'turn_completed', data: { usage: { input_tokens: 600, output_tokens: 90 } } });
+  const estimate = store.getRun(first.runId).context;
+  assert.deepEqual([estimate.usedTokens, estimate.windowTokens, estimate.status, estimate.source], [690, 950, 'warn', 'estimate']);
+  store.finishRun(first.runId, { status: 'completed' });
+  const next = store.createRun({ ...runOptions, mode: 'compact', resumedFromThreadId: 'same' });
+  assert.ok(store.hasActiveRunForThread('same', 'compact'));
+  assert.ok(!store.hasActiveRunForThread('other'));
+  assert.equal(store.findLatestRunByThread('same').runId, next.runId);
+  store.addEvent(next.runId, { kind: 'thread_started', data: { threadId: 'same' } });
+  const context = computeContextTelemetry({ usedTokens: 100, windowTokens: 1000, source: 'app_server',
+    compactionCount: 2, lastCompactedAt: 500, beforeCompactTokens: 880, afterCompactTokens: 100, updatedAt: 500 });
+  const changes = t.mock.method(store, 'notifyChange');
+  store.updateRunContext(next.runId, context);
+  store.updateThreadContext('same', { ...context, updatedAt: 501 });
+  store.updateThreadContext('same', { ...context, source: 'rollout', usedTokens: 880, updatedAt: 100 });
+  assert.deepEqual(changes.mock.calls.map(c => c.arguments), [[next.runId]]);
+  store.addEvent(next.runId, { kind: 'turn_completed', data: { usage: { input_tokens: 830, output_tokens: 900 } } });
+  assert.equal(store.getRun(next.runId).context.usedTokens, 100);
+  const rollout = computeContextTelemetry({ usedTokens: 120, windowTokens: 1000, updatedAt: 510 });
+  store.updateThreadContext('same', rollout);
+  const current = store.getRun(next.runId).context;
+  assert.deepEqual([current.usedTokens, current.beforeCompactTokens, current.afterCompactTokens,
+    current.lastCompactedAt, current.compactionCount], [120, 880, 100, 500, 2]);
+  store.finishRun(next.runId, { status: 'completed' });
+  assert.ok(!store.hasActiveRunForThread('same'));
+  assert.deepEqual(store.getRun(first.runId).context, estimate);
+  store.listRuns()[0].context.usedTokens = 999;
+  assert.equal(store.getRun(next.runId).context.usedTokens, 120);
+  const peer = new RunStore({ dataDir });
+  t.after(() => peer.close());
+  assert.deepEqual(peer.getRun(next.runId).context, current);
+  assert.deepEqual(peer.listRuns().find(r => r.runId === first.runId).context, estimate);
+  const temporary = store.createRun({ ...runOptions, threadId: 'same', ephemeral: true });
+  assert.equal(store.findLatestRunByThread('same').runId, temporary.runId);
+  assert.equal(store.findLatestRunByThread('same', { persistentOnly: true }).runId, next.runId);
+  store.updateThreadContext('same', { ...rollout, usedTokens: 150, updatedAt: 530 });
+  assert.equal(store.getRun(temporary.runId).context, null);
+  assert.equal(store.getRun(next.runId).context.usedTokens, 150);
+});
 
 function fakeRunner(options = {}) {
   const runStore = new RunStore();
@@ -501,6 +547,7 @@ test('persists events and metadata, recovers stale runs once, and clears only fi
   const deadPid = require('node:child_process').spawnSync(process.execPath, ['-e', '']).pid;
   const crashed = diskRun(stale);
   delete crashed.run.serviceTier; // Simulate a snapshot written before speed telemetry.
+  delete crashed.run.context;
   crashed.ownerPid = deadPid;
   fs.writeFileSync(path.join(runsDir, stale.runId + '.json'), JSON.stringify(crashed));
   const reloaded = new RunStore({ dataDir });
@@ -508,6 +555,8 @@ test('persists events and metadata, recovers stale runs once, and clears only fi
   assert.deepEqual(reloaded.getEvents(finished.runId), store.getEvents(finished.runId));
   assert.equal(reloaded.listRuns().find(run => run.runId === finished.runId).serviceTier, 'ultrafast');
   assert.equal(reloaded.getRun(stale.runId).serviceTier, '');
+  assert.equal(reloaded.getRun(stale.runId).context, null);
+  assert.equal(reloaded.listRuns().find(run => run.runId === stale.runId).context, null);
   assert.equal(reloaded.listRuns().find(run => run.runId === stale.runId).serviceTier, '');
   assert.equal(reloaded.getRun(stale.runId).status, 'failed');
   assert.equal(reloaded.getRun(stale.runId).error, 'Bridge server restarted while run was in progress');

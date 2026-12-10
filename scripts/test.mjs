@@ -8,8 +8,10 @@ import { fileURLToPath } from 'node:url';
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const testDir = path.join(root, 'test');
 const nameFilters = process.argv.slice(2).filter(arg => arg.startsWith('--test-name-pattern='));
-const files = process.argv.includes('--browser') ? [path.join(testDir, 'browser', 'monitor.cjs')]
-  : fs.readdirSync(testDir).filter(name => name.endsWith('.test.js')).sort().map(name => path.join(testDir, name));
+const browserTests = ['browser/monitor.cjs', 'browser.test.js'];
+const files = (process.argv.includes('--browser') ? browserTests
+  : fs.readdirSync(testDir).filter(name => name.endsWith('.test.js') && !browserTests.includes(name)).sort())
+  .map(name => path.join(testDir, name));
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-bridge-suite-'));
 const dir = name => {
   const location = path.join(sandbox, name);

@@ -5,12 +5,12 @@ const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
 const { watch } = require('node:fs');
-const { ExternalSessionWatcher } = require('./external-session-watcher');
+const { ExternalSessionWatcher, readThreadRolloutContext } = require('./external-session-watcher');
 const { SettingsStore, readAvailableModels, EFFORTS, POLICY_MODES, SERVICE_TIER_CHOICES } = require('./settings-store');
 const { RunStore } = require('./run-store');
-const { startCodexRun, killRun, isValidResumeThreadId, readLocalCodexConfig, resolveExecutionConfig } = require('./codex-runner');
+const { startCodexRun, startCodexCompact, killRun, isValidResumeThreadId, readLocalCodexConfig, resolveExecutionConfig } = require('./codex-runner');
 const { truncateText } = require('./event-parser');
-const { formatUsage } = require('./usage');
+const { formatUsage, formatContextSummary, formatContextAdvisory, reconcileRolloutContext } = require('./usage');
 
 const UI_URI = 'ui://codex-bridge/monitor.html';
 const UI_MIME = 'text/html;profile=mcp-app';
@@ -22,6 +22,7 @@ const string = { type: 'string' };
 const boolean = { type: 'boolean' };
 const integer = { type: 'integer' };
 const runId = { ...string, minLength: 1 };
+const compactTarget = { run_id: runId, thread_id: { ...string, minLength: 1 } };
 const serviceTier = { ...string, enum: SERVICE_TIER_CHOICES };
 const appOnly = { ui: { visibility: ['app'] } };
 const tools = [
@@ -62,6 +63,20 @@ const tools = [
     name: 'codex_status',
     description: 'Get details for a run or list recent runs.',
     inputSchema: { type: 'object', properties: { run_id: runId } },
+  },
+  {
+    name: 'codex_compact',
+    description: "Compact a Codex thread's context window using native Codex compaction so resumed turns avoid context overflow. Call proactively when codex_wait/codex_status reports CONTEXT_WARNING (>=70%) or CONTEXT_CRITICAL (>=85%).",
+    inputSchema: {
+      type: 'object',
+      properties: { ...compactTarget, cwd: string, conversation_id: string, conversation_title: string,
+        wait_timeout_ms: { ...integer, minimum: 0, default: 120_000 } },
+    },
+  },
+  {
+    name: 'app_compact_thread',
+    description: 'Start native context compaction on an idle Codex thread from the monitor.',
+    inputSchema: { type: 'object', properties: compactTarget }, _meta: appOnly,
   },
   {
     name: 'codex_kill',
@@ -140,7 +155,7 @@ function validateArguments(tool, args) {
     }
     const { type, enum: allowed, minimum, minLength } = properties[name];
     const validType = type === 'integer' ? Number.isSafeInteger(value) : typeof value === type;
-    if (!validType || (allowed && !allowed.includes(value)) || (name === 'resume_thread_id' && !isValidResumeThreadId(value))
+    if (!validType || (allowed && !allowed.includes(value)) || (['thread_id', 'resume_thread_id'].includes(name) && !isValidResumeThreadId(value))
         || (minimum !== undefined && value < minimum) || (minLength && value.length < minLength)) {
       throw new RpcError(-32602, `Invalid argument: ${name}`);
     }
@@ -254,9 +269,11 @@ function policyFeedback(run) {
   return applied.length ? `Policy applied: ${runConfigText(run)} (${applied.join(', ')}).` : '';
 }
 
-function startResult(action, state, activeRunId, summary) {
+function startResult(action, state, activeRunId, summary, context, threadId) {
+  const advisory = formatContextAdvisory(context, threadId);
   const payload = {
     action, activeRunId, settingsSummary: summary, runs: state.runs, selectedRun: state.selectedRun, events: [], nextSeq: 0,
+    ...(context ? { context } : {}),
   };
   // Reserve enough room for cursor growth and JSON separators when appending events.
   const budget = MAX_START_BYTES - 64;
@@ -277,7 +294,7 @@ function startResult(action, state, activeRunId, summary) {
     : `Opened Codex Live monitor. Next dispatch [${runConfigText({
       model: summary.effectiveModel, reasoningEffort: summary.effectiveEffort, serviceTier: summary.effectiveServiceTier,
     })}].`;
-  return toolResult([text, action === 'started' && policyFeedback(state.selectedRun)].filter(Boolean).join('\n'), payload);
+  return toolResult([advisory, text, action === 'started' && policyFeedback(state.selectedRun)].filter(Boolean).join('\n'), payload);
 }
 
 function buildReviewPrompt(prompt, focus) {
@@ -294,7 +311,8 @@ function formatWaitSummary(result) {
   const { run, timedOutWaiting } = result;
   const sec = (run.durationMs / 1000).toFixed(1);
   const metadata = `[${runConfigText(run)} | sandbox=${run.sandbox} | status=${run.status} | exit=${run.exitCode ?? 'n/a'} | thread=${run.threadId || 'n/a'} | duration=${sec}s]`;
-  const header = [metadata, policyFeedback(run)].filter(Boolean).join('\n');
+  const header = [runAdvisory(run), metadata, policyFeedback(run),
+    formatContextSummary(run.context)].filter(Boolean).join('\n');
   if (timedOutWaiting) {
     return `${header}\nCodex is still running (${run.commandCount} commands, ${run.eventCount} events so far). Call codex_wait again with {"run_id":"${run.runId}"} to continue waiting.`;
   }
@@ -302,6 +320,68 @@ function formatWaitSummary(result) {
     ? `Files changed (${run.filesChanged.length}): ${run.filesChanged.map(f => `${f.kind}:${f.path}`).join(', ')}`
     : '';
   return [header, formatUsage(run.usage), filesLine, run.error ? `ERROR: ${run.error}` : '', run.finalOutput || run.stderr].filter(Boolean).join('\n\n');
+}
+
+function runAdvisory(run) {
+  return formatContextAdvisory(run.context, run.ephemeral ? null : run.threadId);
+}
+
+function currentThreadContext(threadId, latest) {
+  const rollout = readThreadRolloutContext(threadId, { model: latest?.model, availableModels: readAvailableModels() });
+  return reconcileRolloutContext(latest?.context, rollout, latest || {});
+}
+
+function persistentThreadRun(store, threadId) {
+  const latest = store.findLatestRunByThread(threadId);
+  if (!latest?.ephemeral) return latest;
+  const persistent = store.findLatestRunByThread(threadId, { persistentOnly: true });
+  if (!persistent) throw new RpcError(-32602, 'This ephemeral Codex session has no persistent thread');
+  return persistent;
+}
+
+function refreshRunContext(store, run) {
+  if (!run?.threadId || run.ephemeral) return run;
+  // A rollout belongs to the thread. A later turn must never rewrite an earlier turn's meter.
+  if (store.findLatestRunByThread(run.threadId, { persistentOnly: true })?.runId !== run.runId) return run;
+  const context = currentThreadContext(run.threadId, run);
+  if (!context || run.context === context) return run;
+  store.updateRunContext(run.runId, context);
+  return { ...run, context };
+}
+
+async function waitForResult(store, id, waitMs, compact = false) {
+  const result = await store.waitForRun(id, waitMs);
+  if (!result.run) return { ...toolResult('Run not found.', result), isError: true };
+  const run = refreshRunContext(store, result.run);
+  const payload = { ...result, run, context: run.context || null,
+    contextAdvisory: runAdvisory(run) || null };
+  if (compact) Object.assign(payload, { action: 'compacted', activeRunId: id, threadId: run.threadId });
+  const isError = !result.timedOutWaiting && run.status !== 'completed';
+  return { ...toolResult(formatWaitSummary(payload), payload), ...(isError ? { isError: true } : {}) };
+}
+
+function waitDuration(args) {
+  // Stay under Antigravity's 180 s per-call RPC deadline.
+  return Math.min(150_000, args.wait_timeout_ms ?? 120_000);
+}
+
+function compactThread(store, args, fromApp) {
+  const requested = args.run_id && store.getRun(args.run_id);
+  const threadId = args.thread_id?.trim() || (!requested?.ephemeral && requested?.threadId);
+  if (!threadId) throw new RpcError(-32602, 'thread_id or a run_id with a Codex threadId is required');
+  if (!isValidResumeThreadId(threadId)) throw new RpcError(-32602, 'Invalid thread_id');
+  const latest = persistentThreadRun(store, threadId);
+  const config = settingsPayload(store);
+  const run = startCodexCompact({
+    runStore: store, threadId, trigger: fromApp ? 'manual' : 'gemini', cwd: args.cwd ?? latest?.cwd,
+    conversationId: args.conversation_id ?? latest?.conversationId,
+    conversationTitle: args.conversation_title ?? latest?.conversationTitle,
+    model: latest?.model, reasoningEffort: latest?.reasoningEffort, serviceTier: latest?.serviceTier,
+    settings: config.settings, localConfig: config.localConfig, availableModels: config.availableModels,
+  });
+  if (!fromApp && waitDuration(args) > 0) return waitForResult(store, run.runId, waitDuration(args), true);
+  return toolResult(`Compaction started (run_id: ${run.runId}). Call codex_wait with {"run_id":"${run.runId}"} to wait for completion.`,
+    { action: 'compacting', activeRunId: run.runId, threadId, run });
 }
 
 async function callTool(store, { name, arguments: args = {} }, client) {
@@ -313,12 +393,15 @@ async function callTool(store, { name, arguments: args = {} }, client) {
     case 'codex_start': {
       const config = settingsPayload(store);
       const summary = settingsSummary(config);
+      const threadId = args.resume_thread_id?.trim();
+      const latest = threadId && persistentThreadRun(store, threadId);
+      const context = threadId && currentThreadContext(threadId, latest);
       const isReview = args.mode === 'review';
       const effectivePrompt = isReview ? buildReviewPrompt(args.prompt, args.focus) : (args.prompt || '').trim();
       if (!effectivePrompt) {
         const state = getState(store, { limit: 20 });
         const activeRunId = state.runs.find(run => run.status === 'running')?.runId ?? null;
-        return startResult('monitor', state, activeRunId, summary);
+        return startResult('monitor', state, activeRunId, summary, context, threadId);
       }
       const run = startCodexRun({
         settings: config.settings, localConfig: config.localConfig, availableModels: config.availableModels,
@@ -329,22 +412,20 @@ async function callTool(store, { name, arguments: args = {} }, client) {
         reasoningEffort: args.reasoning_effort, serviceTier: args.service_tier, skipGitRepoCheck: args.skip_git_repo_check,
         timeoutMs: args.timeout_ms, resumeThreadId: args.resume_thread_id,
       });
-      return startResult('started', getState(store, { selected_run_id: run.runId, limit: 20 }), run.runId, summary);
+      return startResult('started', getState(store, { selected_run_id: run.runId, limit: 20 }), run.runId, summary, context, threadId);
     }
-    case 'codex_wait': {
-      // Clamp safely under Antigravity's 180s per-call MCP RPC timeout.
-      const requested = args.wait_timeout_ms ?? 120_000;
-      const waitMs = Math.max(0, Math.min(150_000, requested));
-      const result = await store.waitForRun(args.run_id, waitMs);
-      if (!result.run) return { ...toolResult('Run not found.', result), isError: true };
-      const isError = !result.timedOutWaiting && result.run.status !== 'completed';
-      return { ...toolResult(formatWaitSummary(result), result), ...(isError ? { isError: true } : {}) };
-    }
+    case 'codex_wait':
+      return waitForResult(store, args.run_id, waitDuration(args));
+    case 'app_compact_thread':
+    case 'codex_compact':
+      return compactThread(store, args, name === 'app_compact_thread');
     case 'codex_status': {
       if (!args.run_id) return toolResult('Recent Codex runs.', { runs: store.listRuns() });
-      const run = store.getRun(args.run_id);
-      return run ? toolResult(`Codex is ${run.status}.`, { run })
-        : { ...toolResult('Run not found.', { run: null }), isError: true };
+      const run = refreshRunContext(store, store.getRun(args.run_id));
+      if (!run) return { ...toolResult('Run not found.', { run: null }), isError: true };
+      const advisory = runAdvisory(run);
+      return toolResult([advisory, `Codex is ${run.status}.`, formatContextSummary(run.context)].filter(Boolean).join('\n'),
+        { run, context: run.context || null, contextAdvisory: advisory || null });
     }
     case 'codex_kill':
     case 'app_kill_run': {
@@ -418,6 +499,7 @@ async function dispatch(store, method, params, client = {}) {
       try {
         return await callTool(store, params, client);
       } catch (error) {
+        if (error.code === 'THREAD_BUSY') return { ...toolResult(error.message, { run: null, errorCode: 'THREAD_BUSY' }), isError: true };
         if (error.code === 'UNSUPPORTED_EFFORT' || error.code === 'UNSUPPORTED_SERVICE_TIER') throw new RpcError(-32602, error.message);
         if (error.code === 'SETTINGS_UNREADABLE') throw new RpcError(-32603, error.message);
         throw error;

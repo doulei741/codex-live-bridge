@@ -3,32 +3,11 @@
 const { after, before, test } = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
-const fs = require('node:fs');
-const os = require('node:os');
 const { pathToFileURL } = require('node:url');
-const { chromium } = require(process.env.PLAYWRIGHT_CORE_PATH || 'playwright-core');
-const { openMonitor, command, filePath, output } = require('./host.cjs');
+const { launchBrowser, openMonitor, command, filePath, output } = require('./host.cjs');
 
 let browser;
-before(async () => {
-  const paths = {
-    win32: [
-      path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft/Edge/Application/msedge.exe'),
-      path.join(process.env.ProgramFiles || '', 'Google/Chrome/Application/chrome.exe'),
-    ],
-    darwin: ['/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Chromium.app/Contents/MacOS/Chromium'],
-    linux: ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/usr/bin/google-chrome', '/opt/google/chrome/chrome'],
-  };
-  const installed = [chromium.executablePath(), ...(paths[process.platform] || [])];
-  const executablePath = process.env.BROWSER_EXECUTABLE || installed.find(file => fs.existsSync(file));
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-browser-'));
-  Object.assign(process.env, { HOME: home, USERPROFILE: home, CODEX_HOME: path.join(home, '.codex'),
-    CODEX_BRIDGE_DATA_DIR: path.join(home, 'data'), XDG_CONFIG_HOME: path.join(home, 'config'),
-    XDG_CACHE_HOME: path.join(home, 'cache') });
-  fs.mkdirSync(process.env.CODEX_HOME);
-  fs.copyFileSync(path.join(__dirname, 'fixtures', 'models_cache.json'), path.join(process.env.CODEX_HOME, 'models_cache.json'));
-  browser = await chromium.launch({ executablePath });
-});
+before(async () => { browser = await launchBrowser(); });
 after(async () => { await browser?.close(); });
 
 test('streamed command revisions preserve the output node, selected text and scroll position', async t => {

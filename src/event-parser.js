@@ -53,6 +53,15 @@ function parseItem(phase, item) {
       : 'in_progress';
   const base = { ...itemId, status };
   switch (item.type) {
+    case 'context_compaction':
+    case 'ContextCompaction': {
+      const data = {};
+      for (const key of ['beforeTokens', 'afterTokens', 'windowTokens', 'beforePercent', 'afterPercent', 'savedTokens']) {
+        const value = item[key] ?? item[key.replace(/[A-Z]/g, c => '_' + c.toLowerCase())];
+        if (Number.isFinite(value) && value >= 0) data[key] = value;
+      }
+      return { ...base, kind: 'context_compaction', data };
+    }
     case 'agent_message':
       return { ...base, kind: 'agent_message', data: messageData(item.text, item.phase) };
     case 'reasoning': {

@@ -27,6 +27,10 @@ test('normalizes Codex 0.171.0 thread and turn JSONL, including absent usage and
 
 test('normalizes Codex 0.171.0 item types and preserves IDs across phases', () => {
   const samples = [
+    ['{"type":"item.started","item":{"id":"compact_1","type":"context_compaction"}}',
+      'context_compaction', 'compact_1', 'in_progress', {}],
+    ['{"type":"item.completed","item":{"id":"compact_1","type":"ContextCompaction","before_tokens":54000,"afterTokens":8000}}',
+      'context_compaction', 'compact_1', 'completed', { beforeTokens: 54000, afterTokens: 8000 }],
     ['{"type":"item.started","item":{"id":"item_0","type":"command_execution","command":"node --version","aggregated_output":"","exit_code":null,"status":"in_progress"}}',
       'command', 'item_0', 'in_progress', { command: 'node --version', output: '', exitCode: null }],
     ['{"type":"item.updated","item":{"id":"item_0","type":"command_execution","command":"node --version","aggregated_output":"v24","exit_code":null,"status":"in_progress"}}',

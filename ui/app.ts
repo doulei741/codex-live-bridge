@@ -3,10 +3,12 @@ import { looseObject, boolean, optional } from 'zod/mini';
 import { button, clockDuration, element, setText, type TimelineEvent } from './timeline';
 import { setupSettings, demoSettings, type SettingsSummary, type SettingsPayload } from './settings';
 import { PollLoop } from './poll-loop.js';
-import { buildThreadReport, fileUri, modelContext } from './ui-utils.js';
+import { buildThreadReport, contextRemindText, fileUri, formatContextUsage, modelContext } from './ui-utils.js';
+import { compact } from '../src/usage.js';
 import { Navigation, primary, type Thread } from './navigation';
+import { contextTarget } from './threads.js';
 import { Turn, type RunSummary, type RunDetail, type FileChange } from './turn';
-import { demoHistory } from './demo';
+import { demoCompact, demoHistory } from './demo';
 
 const ToggleAuxPaneResultSchema = looseObject({ isError: optional(boolean()) });
 type Page = {
@@ -20,6 +22,10 @@ const stream = $('timeline');
 const kill = $<HTMLButtonElement>('btn-kill');
 const search = $<HTMLInputElement>('search-input');
 const expand = $<HTMLButtonElement>('btn-expand-all');
+const compactButton = $<HTMLButtonElement>('btn-compact');
+const remindButton = $<HTMLButtonElement>('btn-remind-compact');
+const pendingCompactions = new Set<string>();
+let compactError: { threadId: string; message: string } | undefined;
 const filters = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill'));
 const app = new App({ name: 'Codex Bridge', version: '2.0.0' }, {});
 const nav = new Navigation(id => selectRun(id, true));
@@ -140,10 +146,91 @@ function pendingTurn() {
   });
 }
 
+function renderContext(thread?: Thread) {
+  const bar = $('context-bar');
+  bar.hidden = !thread;
+  if (!thread) return;
+  const { threadId, context } = contextTarget(thread);
+  const label = $('context-label');
+  setText(label, formatContextUsage(context));
+  const source = context?.source === 'estimate' ? '估算' : context?.source === 'app_server' ? 'Codex app-server' : 'Codex rollout';
+  label.title = context ? `剩余 ${compact(context.remainingTokens)} tokens · 来源 ${source} · 已压缩 ${context.compactionCount} 次` : '';
+  const status = context?.status || 'unknown';
+  bar.dataset.status = status;
+  const meter = bar.querySelector<HTMLElement>('[role="progressbar"]')!;
+  if (context) meter.setAttribute('aria-valuenow', String(context.usedPercent));
+  else meter.removeAttribute('aria-valuenow');
+  (meter.firstElementChild as HTMLElement).style.width = (context?.usedPercent || 0) + '%';
+  const badge = $('context-badge');
+  badge.hidden = status !== 'warn' && status !== 'critical';
+  setText(badge, status === 'critical' ? '即将占满 · 优先压缩' : status === 'warn' ? '建议压缩' : '');
+  remindButton.hidden = badge.hidden || !threadId || !connected || !app.getHostCapabilities()?.updateModelContext;
+  const active = thread.activeRuns.filter(r => threadId && (r.threadId === threadId || r.resumedFromThreadId === threadId));
+  const compacting = pendingCompactions.has(threadId) || active.some(r => r.mode === 'compact');
+  const reason = !threadId ? '当前会话无持久 threadId，无法压缩' : compacting ? '上下文压缩正在进行中'
+    : active.length ? '请等待当前轮次结束或中止后再压缩' : '';
+  compactButton.disabled = !!reason;
+  compactButton.title = reason || '使用 Codex 原生压缩，继续当前线程';
+  setText(compactButton, compacting ? '压缩中…' : '压缩上下文');
+  const message = compactError && compactError.threadId === threadId ? compactError.message : '';
+  setText($('context-error'), message);
+  $('context-error').hidden = !message;
+}
+
+remindButton.addEventListener('click', async () => {
+  if (!current || remindButton.hidden || remindButton.disabled) return;
+  const { threadId, context } = contextTarget(current);
+  const reminder = contextRemindText({ threadId, context });
+  if (!reminder) return;
+  remindButton.disabled = true;
+  try {
+    await app.updateModelContext({ content: [{ type: 'text', text: reminder }] });
+    if (current && contextTarget(current).threadId === threadId) feedback(remindButton, '已提醒');
+  } catch {
+    if (current && contextTarget(current).threadId === threadId) feedback(remindButton, '提醒失败');
+  } finally { remindButton.disabled = false; }
+});
+
+compactButton.addEventListener('click', async () => {
+  if (!current || compactButton.disabled) return;
+  const { run, context, threadId } = contextTarget(current);
+  if (!threadId) return;
+  pendingCompactions.add(threadId);
+  compactError = undefined;
+  renderContext(current);
+  try {
+    let started: RunSummary;
+    if (demo) {
+      const page = demoCompact({ ...run, context });
+      demo.set(page.detail.runId, page);
+      started = page.detail;
+    } else {
+      const response = await app.callServerTool({ name: 'app_compact_thread', arguments: { run_id: run.runId, thread_id: threadId } });
+      const result = response.structuredContent;
+      if (response.isError || !result?.run) {
+        const reason = response.content?.find(part => part.type === 'text');
+        throw new Error(reason?.type === 'text' ? reason.text : '无法启动压缩');
+      }
+      started = result.run as RunSummary;
+    }
+    if (!runs.some(r => r.runId === started.runId)) runs = [started, ...runs];
+    nav.load(runs);
+    current = nav.find(selectedId);
+    if (current?.turns.some(r => r.runId === started.runId)) selectedId = started.runId;
+  } catch (error) {
+    compactError = { threadId, message: '压缩失败 · ' + (error instanceof Error ? error.message : String(error)) };
+  } finally {
+    pendingCompactions.delete(threadId);
+    render();
+    refresh();
+  }
+});
+
 function render(page?: Page) {
   const thread = current;
   const target = thread && primary(thread);
   nav.render(thread);
+  renderContext(thread);
   setText(title, thread?.title || '等待 Gemini 派发任务');
   title.title = thread ? thread.cwd + ' · ' + thread.title : '';
   $('status-dot').className = 'status-dot ' + (target?.status || 'idle');

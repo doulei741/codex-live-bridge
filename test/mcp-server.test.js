@@ -58,6 +58,9 @@ test('MCP server exposes Antigravity MCP App resources, entrypoints, live stream
     );
     assert.deepEqual(byName.get('app_get_state')._meta.ui.visibility, ['app']);
     assert.equal(byName.get('app_get_state').inputSchema.properties.wait_ms.default, 0);
+    assert.deepEqual(byName.get('app_compact_thread')._meta.ui.visibility, ['app']);
+    assert.equal(byName.get('codex_compact').inputSchema.properties.wait_timeout_ms.default, 120000);
+    assert.match(byName.get('codex_compact').description, /CONTEXT_CRITICAL/);
     assert.ok(byName.get('codex_start').inputSchema.properties.reasoning_effort.enum.includes('ultra'));
     for (const name of ['codex_start', 'app_update_settings']) {
       assert.deepEqual(byName.get(name).inputSchema.properties.service_tier.enum,
@@ -167,6 +170,123 @@ test('MCP server exposes Antigravity MCP App resources, entrypoints, live stream
 });
 
 const call = (store, name, args, client) => dispatch(store, 'tools/call', { name, arguments: args }, client);
+
+function compactFixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-mcp-context-'));
+  const home = path.join(dir, 'codex-home');
+  fs.mkdirSync(home);
+  const oldEnv = { CODEX_HOME: process.env.CODEX_HOME, CODEX_CLI_PATH: process.env.CODEX_CLI_PATH };
+  process.env.CODEX_HOME = home;
+  process.env.CODEX_CLI_PATH = path.join(__dirname, 'helpers', 'compact-app-server.cjs');
+  const store = new RunStore({ dataDir: path.join(dir, 'bridge') });
+  t.after(() => {
+    store.close();
+    for (const [key, value] of Object.entries(oldEnv)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  });
+  return { store, dir, home };
+}
+
+test('wait, status and resumed start surface exact warning/critical pressure before the watcher polls', async t => {
+  const { store, dir, home } = compactFixture(t);
+  const threadId = 'thr-test-001';
+  const { runId } = store.createRun({ model: 'gpt-6.2-astra', cwd: dir });
+  store.addEvent(runId, { kind: 'thread_started', data: { threadId } });
+  store.finishRun(runId, { status: 'completed' });
+  const date = new Date();
+  const day = path.join(home, 'sessions', String(date.getFullYear()), String(date.getMonth() + 1).padStart(2, '0'),
+    String(date.getDate()).padStart(2, '0'));
+  fs.mkdirSync(day, { recursive: true });
+  const file = path.join(day, 'rollout-test-' + threadId + '.jsonl');
+  fs.writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id: threadId } }) + '\n', { flag: 'wx' });
+  process.env.CODEX_CLI_PATH = createFakeCodexFixture(dir);
+  let latestId = runId;
+  for (const [used, advisory] of [[700, 'CONTEXT_WARNING'], [850, 'CONTEXT_CRITICAL']]) {
+    fs.appendFileSync(file, JSON.stringify({ type: 'event_msg', timestamp: new Date().toISOString(),
+      payload: { type: 'token_count', info: { last_token_usage: { total_tokens: used }, model_context_window: 1000 } } }) + '\n');
+    for (const name of ['codex_wait', 'codex_status']) {
+      const result = await call(store, name, { run_id: latestId });
+      assert.match(result.content[0].text.split('\n')[0], new RegExp(advisory));
+      assert.match(result.content[0].text, /Context: /);
+      assert.equal(result.structuredContent.context.source, 'rollout');
+      assert.equal(result.structuredContent.context.usedTokens, used);
+      assert.ok(result.structuredContent.contextAdvisory.includes('codex_compact({"thread_id":"thr-test-001"})'));
+    }
+    const start = await call(store, 'codex_start', { resume_thread_id: threadId, prompt: 'continue', cwd: dir });
+    assert.match(start.content[0].text, new RegExp(advisory));
+    assert.equal(start.structuredContent.context.usedTokens, used);
+    latestId = start.structuredContent.activeRunId;
+    assert.equal((await call(store, 'codex_wait', { run_id: latestId })).structuredContent.run.status, 'completed');
+  }
+  assert.equal((await call(store, 'codex_status', { run_id: runId })).structuredContent.context.usedTokens, 700);
+});
+
+test('both compaction tools validate targets, reject busy threads, and compact a finished external CLI thread', async t => {
+  const { store, dir } = compactFixture(t);
+  const threadId = 'thread-external-test';
+  const runId = 'ext-' + threadId;
+  const external = { runId, threadId, source: 'external', mode: 'exec', cwd: dir,
+    conversationId: 'topic-17', conversationTitle: 'Release review', model: 'gpt-6.2-astra',
+    reasoningEffort: 'high', serviceTier: 'priority', startedAt: Date.now() - 10_000, finishedAt: null,
+    status: 'running', filesChanged: [], eventCount: 0, durationMs: 0 };
+  store.upsertExternal(external, []);
+  for (const name of ['codex_compact', 'app_compact_thread']) {
+    await assert.rejects(call(store, name, { run_id: 'missing' }), { code: -32602 });
+    await assert.rejects(call(store, name, { thread_id: '--invalid' }), { code: -32602 });
+    const busy = await call(store, name, { thread_id: threadId });
+    assert.equal(busy.isError, true);
+    assert.deepEqual(busy.structuredContent, { run: null, errorCode: 'THREAD_BUSY' });
+  }
+  store.upsertExternal({ ...external, status: 'completed', finishedAt: Date.now() - 5000 }, []);
+  const app = (await call(store, 'app_compact_thread', { run_id: runId })).structuredContent;
+  assert.equal(app.action, 'compacting');
+  assert.equal(app.run.threadId, threadId);
+  assert.equal(app.run.title, '手动压缩上下文');
+  assert.equal(app.run.cwd, dir);
+  assert.equal(app.run.serviceTier, 'priority');
+  assert.equal(app.run.reasoningEffort, 'high');
+  assert.equal(app.run.conversationId, 'topic-17');
+  assert.equal(app.run.conversationTitle, 'Release review');
+  const duplicate = await call(store, 'codex_compact', { thread_id: threadId });
+  assert.equal(duplicate.structuredContent.errorCode, 'THREAD_BUSY');
+  assert.equal((await call(store, 'codex_wait', { run_id: app.activeRunId })).structuredContent.run.status, 'completed');
+
+  const sync = await call(store, 'codex_compact', { run_id: app.activeRunId, conversation_title: 'Updated title' });
+  assert.equal(sync.isError, undefined);
+  const result = sync.structuredContent;
+  assert.equal(result.action, 'compacted');
+  assert.equal(result.timedOutWaiting, false);
+  assert.equal(result.threadId, threadId);
+  assert.equal(result.run.title, 'Gemini 触发上下文压缩');
+  assert.equal(result.run.conversationTitle, 'Updated title');
+  assert.equal(result.context.source, 'app_server');
+  assert.equal(result.context.usedTokens, 36700);
+  assert.equal(result.context.compactionCount, 2);
+  assert.match(sync.content[0].text, /thread-external-test/);
+  const asyncStart = await call(store, 'codex_compact', { thread_id: threadId, wait_timeout_ms: 0 });
+  assert.match(asyncStart.content[0].text, /codex_wait/);
+  const waited = await call(store, 'codex_wait', { run_id: asyncStart.structuredContent.activeRunId });
+  assert.equal(waited.structuredContent.run.status, 'completed');
+  assert.equal(waited.structuredContent.context.compactionCount, 3);
+});
+
+test('an ephemeral thread identifier cannot be used to compact a temporary session', async t => {
+  const { store } = compactFixture(t);
+  const threadId = 'temporary-thread';
+  const { runId } = store.createRun({ ephemeral: true, model: 'gpt-6.2-astra' });
+  store.addEvent(runId, { kind: 'thread_started', data: { threadId } });
+  store.addEvent(runId, { kind: 'turn_completed', data: { usage: { input_tokens: 230000, output_tokens: 500 } } });
+  store.finishRun(runId, { status: 'completed' });
+  for (const name of ['codex_wait', 'codex_status']) {
+    const response = await call(store, name, { run_id: runId });
+    assert.equal(response.structuredContent.context.status, 'critical');
+    assert.match(response.structuredContent.contextAdvisory, /Start a fresh Codex thread/);
+  }
+  await assert.rejects(call(store, 'codex_compact', { run_id: runId }), { code: -32602 });
+  await assert.rejects(call(store, 'app_compact_thread', { thread_id: threadId }), { code: -32602 });
+});
 
 test('settings preview and monitor summaries use the catalog while a historical turn retains its own speed', async t => {
   const originalHome = process.env.CODEX_HOME;

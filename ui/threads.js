@@ -88,6 +88,20 @@ function groupThreads(runs) {
     || b.latest.startedAt - a.latest.startedAt || a.id.localeCompare(b.id));
 }
 
+function contextTarget(thread) {
+  const primary = thread.active || thread.latest;
+  // One Gemini conversation can include multiple independent Codex sessions.
+  // The meter on a live card belongs to its active session.
+  const threadId = primary.ephemeral ? null : primary.threadId || (primary.status === 'running' && primary.resumedFromThreadId) || null;
+  if (!threadId) return { run: primary, threadId: null, context: primary.context ?? null };
+  const matches = r => r.threadId === threadId && !r.ephemeral;
+  const run = thread.turns.findLast(matches) || primary;
+  // A successful compaction invalidates all preceding samples, even when
+  // the app-server did not publish the post-compaction count.
+  const sample = thread.turns.findLast(r => matches(r) && (r.context || (r.mode === 'compact' && r.status === 'completed')));
+  return { run, threadId, context: sample?.context ?? null };
+}
+
 function groupWorkspaces(threads) {
   const groups = new Map();
   for (const thread of threads) {
@@ -105,4 +119,4 @@ function promptPreview(prompt, expanded = false) {
   return { text: truncated ? lines.slice(0, 6).join('\n') : full, lineCount: lines.length, truncated };
 }
 
-module.exports = { groupThreads, groupWorkspaces, promptPreview };
+module.exports = { groupThreads, groupWorkspaces, contextTarget, promptPreview };

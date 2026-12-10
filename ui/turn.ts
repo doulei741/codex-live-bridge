@@ -3,9 +3,16 @@ import { promptPreview } from './threads.js';
 import { formatUsage, speedLabel } from './ui-utils.js';
 
 export type FileChange = { path: string; kind: string };
+export interface ContextTelemetry {
+  usedTokens: number; windowTokens: number; usedPercent: number; remainingTokens: number;
+  status: 'normal' | 'warn' | 'critical'; source: string; compactionCount: number;
+  lastCompactedAt: number | null; updatedAt: number; beforeCompactTokens?: number; afterCompactTokens?: number;
+}
 export interface RunSummary {
   runId: string; title: string; cwd: string; model: string; reasoningEffort: string; mode: string; sandbox: string;
   serviceTier?: string | null;
+  ephemeral?: boolean;
+  context?: ContextTelemetry | null;
   source?: string; externalReadOnly?: boolean; conversationId?: string; conversationTitle?: string;
   status: string; activityPreview?: string; startedAt: number; finishedAt: number | null; durationMs: number;
   threadId: string | null; resumedFromThreadId?: string | null; exitCode: number | null;
@@ -36,6 +43,7 @@ export class Turn {
   private model = element('span', 'model-chip');
   private speed = element('span', 'speed-badge');
   private policy = element('span', 'policy-badge');
+  private compactBadge = element('span', 'compact-mode-badge', 'compact');
   private prompt = element('div', 'prompt-body');
   private more: HTMLButtonElement;
   private copy: HTMLButtonElement;
@@ -58,7 +66,7 @@ export class Turn {
     this.time.textContent = new Date(run.startedAt).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
     this.time.title = new Date(run.startedAt).toLocaleString();
     const modelLine = element('div', 'model-line');
-    modelLine.append(this.model, ' · ', this.speed, this.policy);
+    modelLine.append(this.model, ' · ', this.speed, this.policy, this.compactBadge);
     header.append(this.sender, this.number, this.time, modelLine, this.copy);
     this.bubble.append(header, this.prompt, this.more);
     this.timeline = new Timeline(run, { ...actions, file: file => actions.file(file, this.summary.cwd) });
@@ -66,7 +74,7 @@ export class Turn {
     response.append(element('strong', 'sender response-sender', 'GPT · Codex'), this.timeline.rail, this.timeline.replies);
     const footer = element('footer', 'turn-footer');
     this.resume = button('复制 resume', 'micro-btn resume-turn', () => {
-      if (this.summary.threadId) actions.copy('codex resume ' + this.summary.threadId, this.resume);
+      if (this.summary.threadId && !this.summary.ephemeral) actions.copy('codex resume ' + this.summary.threadId, this.resume);
     });
     this.export = button('导出 Markdown', 'micro-btn export-thread', () => actions.export(this.export));
     this.export.title = '复制整个对话的 Markdown';
@@ -88,7 +96,8 @@ export class Turn {
   update(run: RunSummary, index: number, total: number, primary: boolean, canAttach: boolean, events: TimelineEvent[] = [], floor = 0) {
     this.summary = run;
     const external = run.source === 'external';
-    setText(this.sender, external ? '外部 CLI → GPT' : 'Gemini → GPT');
+    setText(this.sender, run.mode === 'compact' ? '上下文压缩' : external ? '外部 CLI → GPT' : 'Gemini → GPT');
+    this.compactBadge.hidden = run.mode !== 'compact';
     this.number.hidden = total <= 1;
     setText(this.number, '第 ' + (index + 1) + ' 轮');
     setText(this.model, (run.model || '模型未记录') + ' · ' + (run.reasoningEffort || '强度未记录'));
@@ -111,14 +120,14 @@ export class Turn {
       this.showPrompt();
     }
     this.copy.disabled = !this.detail?.prompt;
-    this.resume.hidden = !run.threadId;
+    this.resume.hidden = !run.threadId || !!run.ephemeral;
     this.resume.title = 'codex resume ' + (run.threadId || '');
     for (const [btn, id] of [[this.resume, 'btn-resume'], [this.attach, 'btn-attach'], [this.export, 'btn-export']] as const) {
       if (primary) btn.id = id; else btn.removeAttribute('id');
     }
     this.attach.hidden = !canAttach;
     this.attach.disabled = !this.detail;
-    setText(this.usage, formatUsage(run.usage));
+    setText(this.usage, [formatUsage(run.usage), run.context && '上下文 ' + run.context.usedPercent + '%'].filter(Boolean).join(' · '));
     this.timeline.update(this.detail ? { ...this.detail, ...run } : run, index === total - 1, events, floor);
   }
 }

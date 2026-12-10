@@ -10,6 +10,9 @@
   --edge: var(--color-border-primary, light-dark(#d4d5d3, #454749));
   --good: var(--color-text-success, light-dark(#207255, #75d2a4));
   --error: var(--color-text-danger, light-dark(#a33232, #f09792));
+  --warn: var(--color-text-warning, light-dark(#9a6700, #e5b567));
+  --warn-surface: color-mix(in srgb, var(--warn) 9%, var(--surface));
+  --danger-surface: color-mix(in srgb, var(--error) 9%, var(--surface));
   --focus: var(--color-text-info, light-dark(#305c9f, #99baed));
   --mono: var(--font-mono, ui-monospace, "SFMono-Regular", Consolas, monospace);
   --gutter: clamp(12px, 2.35vw, 28px);
@@ -103,6 +106,23 @@ h1, h2, h3, p { margin: 0; }
 .active-byline { grid-column: 2 / -1; gap: 4px; }
 .active-config { grid-column: 2 / -1; font-size: 11px; color: var(--muted); }
 .active-preview { font-family: var(--mono); }
+.context-bar {
+  flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px;
+  padding: 7px var(--gutter) 8px; border-bottom: 1px solid var(--line); font-size: 11.5px;
+}
+.context-reading, .context-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 7px; }
+.context-actions { margin-inline-start: auto; }
+#context-label, .context-pill { font-variant-numeric: tabular-nums; }
+#context-label { color: var(--muted); }
+.context-meter { flex: 0 0 100%; height: 3px; overflow: hidden; border-radius: 2px; background: var(--hover); }
+.context-meter > span { display: block; height: 100%; background: var(--context-ink, var(--good)); }
+.context-bar[data-status=warn], .context-pill[data-status=warn] { --context-ink: var(--warn); --context-tint: var(--warn-surface); }
+.context-bar[data-status=critical], .context-pill[data-status=critical] { --context-ink: var(--error); --context-tint: var(--danger-surface); }
+.context-badge, .context-pill, .compact-mode-badge { border-radius: 4px; font-size: 10.5px; white-space: nowrap; padding: 0 5px; }
+.context-badge, .context-pill { color: var(--context-ink); background: var(--context-tint); }
+.compact-mode-badge { color: var(--muted); background: var(--raised); border: 1px solid var(--line); }
+.compact-btn { color: var(--context-ink, var(--muted)); background: var(--context-tint, var(--surface)); border: 1px solid var(--edge); }
+#context-error { color: var(--error); overflow-wrap: anywhere; }
 .timeline-controls { flex: none; flex-wrap: wrap; justify-content: space-between; border-bottom: 1px solid var(--line); padding: 5px var(--gutter); gap: 3px 6px; }
 .filter-group, .timeline-actions { flex-wrap: wrap; gap: 2px; }
 .timeline-actions { margin-inline-start: auto; }

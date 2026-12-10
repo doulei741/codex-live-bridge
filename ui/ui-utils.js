@@ -91,7 +91,19 @@ function formatItemDuration(ms) {
   return Number((Math.max(0, ms) / 1000).toFixed(1)) + 's';
 }
 
-const { formatUsage } = require('../src/usage.js');
+const { compact, formatContextSummary, formatUsage } = require('../src/usage.js');
+
+function formatContextUsage(context) {
+  if (!context) return '上下文 待统计';
+  return `上下文 ${context.usedPercent}% · ${compact(context.usedTokens)} / ${compact(context.windowTokens)}`;
+}
+
+function contextRemindText(run) {
+  const { context, threadId } = run || {};
+  if (!threadId || run.ephemeral || !context || !['warn', 'critical'].includes(context.status)) return '';
+  return `Codex thread ${threadId} is at ${context.usedPercent}% context (${compact(context.usedTokens)}/${compact(context.windowTokens)}). `
+    + `Please prioritize calling codex_compact(${JSON.stringify({ thread_id: threadId })}) before sending further resumed turns.`;
+}
 
 function speedLabel(tier) {
   switch (tier) {
@@ -173,6 +185,7 @@ function exportMarkdown(run, events, level = 1, title = run.title) {
   if (run.threadId) lines.push('- Thread: ' + run.threadId);
   if (run.resumedFromThreadId) lines.push('- Resumed from: ' + run.resumedFromThreadId);
   if (run.usage) lines.push('- Tokens: ' + formatUsage(run.usage));
+  if (run.context) lines.push('- ' + formatContextSummary(run.context));
   lines.push('', section + 'Prompt', '', fenced(run.prompt), '', section + 'Commands');
   for (const e of events) if (e.kind === 'command') {
     const state = e.data.exitCode != null ? 'exit ' + e.data.exitCode : e.status;
@@ -204,5 +217,5 @@ function modelContext(run) {
     clip(run.finalOutput || run.stderr, 2200)].filter(Boolean).join('\n\n');
 }
 
-module.exports = { escapeHtml, renderMarkdown, prettifyCommand, formatItemDuration, formatUsage, speedLabel, formatRunConfig,
+module.exports = { escapeHtml, renderMarkdown, prettifyCommand, formatItemDuration, formatUsage, formatContextUsage, contextRemindText, speedLabel, formatRunConfig,
   fileUri, toFileUri: fileUri, eventFilters, exportMarkdown, buildThreadReport, modelContext, updateOutputText, trimExpiredRows };

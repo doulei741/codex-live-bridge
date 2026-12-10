@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { once, EventEmitter } = require('node:events');
-const { ExternalSessionWatcher, writerIsActive } = require('../src/external-session-watcher');
+const { ExternalSessionWatcher, writerIsActive, readThreadRolloutContext } = require('../src/external-session-watcher');
 const { RunStore } = require('../src/run-store');
 
 const start = new Date(2026, 11, 7, 12).getTime();
@@ -144,6 +144,77 @@ test('maps root rollout records to run metadata and the bridge timeline', async 
   f.append(file, begin() + event('turn_aborted', { reason: 'other' }));
   f.watcher.scan();
   assert.equal(f.store.getRun(id).status, 'failed');
+});
+
+test('external timelines and bridge-only telemetry deduplicate both compaction record orders', t => {
+  const f = fixture(t);
+  const owned = f.store.createRun({ threadId: 'bridge', mode: 'exec' });
+  const source = begin() + record('turn_context', { model: 'gpt-6.2-astra', turn_id: 't1' })
+    + event('token_count', { info: { model_context_window: 200000, last_token_usage: { total_tokens: 180000 },
+      total_token_usage: { input_tokens: 400000 } } })
+    + record('compacted', {}, 50)
+    + event('item_completed', { turn_id: 't1', item: { type: 'ContextCompaction', id: 'a' } }, 3000)
+    + record('turn_context', { model: 'gpt-6.2-astra', turn_id: 't2' }, 3100)
+    + event('item_completed', { turn_id: 't2', item: { type: 'ContextCompaction', id: 'b' } }, 3100)
+    + record('compacted', {}, 3120)
+    + event('token_count', { info: { last_token_usage: { input_tokens: 15000, output_tokens: 5000 } } }, 3300)
+    + event('turn_complete', {}, 3400);
+  f.write('now-bridge', meta('bridge') + source);
+  f.write('now-other', meta('other') + source, f.yesterday);
+  f.watcher.scan();
+  assert.deepEqual(f.store.listRuns().map(run => run.runId).sort(), [owned.runId, 'ext-other'].sort());
+  assert.equal(f.store.getEvents(owned.runId).events.length, 1);
+  const run = f.store.getRun('ext-other');
+  assert.deepEqual(run.usage, { input_tokens: 400000 });
+  assert.equal(f.store.getEvents(run.runId).events.filter(e => e.kind === 'context_compaction' && e.status === 'completed').length, 2);
+  assert.equal(run.context.usedTokens, 20000);
+  assert.equal(run.context.windowTokens, 258400);
+  assert.equal(run.context.compactionCount, 2);
+  assert.equal(run.context.lastCompactedAt, start + 3100);
+  assert.equal(run.context.updatedAt, start + 3300);
+  assert.deepEqual(f.store.getRun(owned.runId).context, run.context);
+  for (const id of ['other', 'bridge']) {
+    assert.deepEqual(readThreadRolloutContext(id, { now: start, codexHome: path.dirname(f.watcher.root) }), run.context);
+  }
+});
+
+test('synchronous refresh finds older dates, tails appends and ignores unfinished JSON', t => {
+  const f = fixture(t);
+  const file = f.write('stamp-late-thread', meta('late-thread') + record('turn_context', { model: 'custom' })
+    + event('token_count', { info: { last_token_usage: { total_tokens: 700 }, model_context_window: 1000 } }, 1));
+  const day = 24 * 60 * 60 * 1000;
+  const codexHome = path.dirname(f.watcher.root);
+  const read = () => readThreadRolloutContext('late-thread', { now: () => start + day * 13, codexHome });
+  assert.deepEqual([read().status, read().windowTokens], ['warn', 1000]);
+  const reads = f.reads.length;
+  read();
+  assert.equal(f.reads.length, reads);
+  const line = event('token_count', { info: { last_token_usage: { total_tokens: 880 }, model_context_window: 1000 } }, 2);
+  f.append(file, line.slice(0, -15));
+  assert.equal(read().usedTokens, 700);
+  f.append(file, line.slice(-15, -1));
+  assert.equal(read().status, 'critical');
+  f.append(file, '\n' + record('compacted', {}, 3));
+  assert.equal(read().compactionCount, 1);
+  assert.equal(readThreadRolloutContext('late-thread', { codexHome, now: start + day * 14 }).compactionCount, 1);
+  assert.equal(readThreadRolloutContext('late-thread', { codexHome, now: start + day * 15 }), null);
+  assert.equal(readThreadRolloutContext('../late-thread', { codexHome }), null);
+});
+
+test('compaction replacement histories can exceed the timeline line-size limit', t => {
+  const f = fixture(t);
+  const id = 'large-compact';
+  f.write('stamp-' + id, meta(id) + begin() +
+    event('token_count', { info: { last_token_usage: { total_tokens: 100 }, model_context_window: 150 } }) +
+    record('compacted', { replacement_history: ['a'.repeat(17 * 1024 * 1024)] }, 99));
+  f.watcher.scan();
+  f.watcher.scan();
+  f.watcher.scan();
+  const telemetry = f.store.getRun('ext-' + id).context;
+  assert.equal(telemetry.compactionCount, 1);
+  assert.equal(telemetry.lastCompactedAt, start + 99);
+  assert.equal(f.store.getEvents('ext-' + id).events.at(-1).kind, 'context_compaction');
+  assert.deepEqual(readThreadRolloutContext(id, { now: start, codexHome: path.dirname(f.watcher.root) }), telemetry);
 });
 
 test('tails multi-megabyte files once and buffers UTF-8 and incomplete lines across scans', t => {

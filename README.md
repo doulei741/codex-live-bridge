@@ -55,6 +55,20 @@ Gemini 调用 `codex_start` 时，`conversation_title` 描述当前讨论的主�
 - **复制指令** copies that turn’s prompt. **复制 resume** copies its resume command. **导出 Markdown** copies the entire loaded conversation, including commands, output and replies.
 - 宿主支持时，点击文件可在 Antigravity 中打开，**附加到对话** 可将本轮摘要传给下一次 Gemini 对话。外部或其他窗口拥有的任务会显示只读状态。
 
+## Context window and compaction · 上下文窗口与压缩
+
+Codex Live shows the latest token count against the thread’s effective context window. Hover over the meter for remaining tokens, source and compaction count. Native rollout or app-server measurements take precedence. When only turn usage is available, the bridge labels the estimate `(est.)`.
+
+| Context used · 已用比例 | Gemini and Codex Live · 提醒与操作 |
+| --- | --- |
+| <70% | Normal · 正常，可继续使用同一线程。 |
+| ≥70% | `CONTEXT_WARNING` · 建议在下一次长任务前压缩。 |
+| ≥85% | `CONTEXT_CRITICAL` · 优先压缩，再续接当前线程。 |
+
+Gemini sees the advisory in `codex_wait`, `codex_status` and resumed `codex_start` results. Call `codex_compact({"thread_id":"<threadId>"})` or pass a `run_id` that identifies the thread. After compaction completes, use that same thread ID in `resume_thread_id`. To start asynchronously, pass `wait_timeout_ms: 0` and call `codex_wait` on the returned bridge run ID.
+
+在 Codex Live 中选中会话，点击 **压缩上下文** 即可通过面板专用工具 `app_compact_thread` 执行原生压缩。面板会新增一轮压缩记录，有统计时显示前后占用及释放的 token。运行中的线程须先结束当前轮次，已结束的外部 CLI 线程也可压缩。达到提醒阈值且宿主支持时，**提醒 Gemini** 可将占用比例、线程 ID 和压缩指令附加到下一次 Gemini 对话。
+
 ## Model, reasoning effort and speed · 模型、思考强度与速度
 
 The top-bar pill previews the next dispatch, for example **gpt-6.2-astra · ultra · 快速**. Open it to choose the model, reasoning effort, speed and policy. Changes apply to future dispatches across windows. Each turn header, running conversation and sidebar row shows its own recorded settings. Markdown exports include the speed for each turn. Older runs and external CLI sessions that did not report a tier show **速度未记录**.
