@@ -8,6 +8,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const { SettingsStore, readAvailableModels, resolveModelContextWindow } = require('../src/settings-store');
+const { settingsSummary } = require('../src/settings-view');
 const { normalizeWorkspacePath, conversationScopeKey } = require('../src/workspace-key');
 const { resolveExecutionConfig, startCodexRun } = require('../src/codex-runner');
 
@@ -16,6 +17,16 @@ function fixture(t) {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
+
+test('legacy settings without a target produce a global summary', () => {
+  const settings = { model: 'auto', reasoningEffort: 'auto', serviceTier: 'auto', policyMode: 'enforce', updatedAt: 42 };
+  const effectivePreview = { model: 'fixture-full', reasoningEffort: 'high', serviceTier: 'priority' };
+  assert.deepEqual(settingsSummary({ settings, effectivePreview }), {
+    ...settings, effectiveModel: 'fixture-full', effectiveEffort: 'high', effectiveServiceTier: 'priority',
+    activeScope: 'global', targetWorkspaceKey: '', targetConversationKey: null,
+    hasWorkspaceOverride: false, hasConversationOverride: false, overrideKeys: { workspaces: [], conversations: [] },
+  });
+});
 
 test('catalog normalizes context limits and resolves cache and offline windows', t => {
   const dir = fixture(t);

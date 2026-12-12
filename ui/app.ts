@@ -1,7 +1,7 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 import { looseObject, boolean, optional } from 'zod/mini';
 import { button, clockDuration, element, setText, type TimelineEvent } from './timeline';
-import { setupSettings, type SettingsSummary, type SettingsPayload } from './settings';
+import { setupSettings, type SettingsSummary, type SettingsResult } from './settings';
 import { PollLoop } from './poll-loop.js';
 import { buildThreadReport, contextRemindText, fileUri, formatContextUsage, modelContext } from './ui-utils.js';
 import { compact } from '../src/usage.js';
@@ -50,7 +50,7 @@ const settings = setupSettings(async (target, patch) => {
   const res = await app.callServerTool({ name: patch ? 'app_update_settings' : 'app_get_settings',
     arguments: { ...target, ...patch } });
   if (res.isError || !res.structuredContent) throw new Error('宿主未返回设置');
-  return res.structuredContent as SettingsPayload;
+  return res.structuredContent as SettingsResult;
 }, keys => nav.setOverrides(keys));
 
 const feedbackTimers = new WeakMap<HTMLElement, ReturnType<typeof setTimeout>>();

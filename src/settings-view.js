@@ -44,8 +44,10 @@ function settingsView(resolved, target, scope, preview) {
 
 function settingsSummary({ settings, effectivePreview, target, activeScope, hasWorkspaceOverride, hasConversationOverride, overrideKeys }) {
   return { ...settings, effectiveModel: effectivePreview.model, effectiveEffort: effectivePreview.reasoningEffort,
-    effectiveServiceTier: effectivePreview.serviceTier, activeScope, targetWorkspaceKey: target.workspaceKey,
-    targetConversationKey: target.conversationKey, hasWorkspaceOverride, hasConversationOverride, overrideKeys };
+    effectiveServiceTier: effectivePreview.serviceTier, activeScope: activeScope || 'global',
+    targetWorkspaceKey: target?.workspaceKey ?? '', targetConversationKey: target?.conversationKey ?? null,
+    hasWorkspaceOverride: !!hasWorkspaceOverride, hasConversationOverride: !!hasConversationOverride,
+    overrideKeys: overrideKeys || { workspaces: [], conversations: [] } };
 }
 
 module.exports = { settingsTarget, settingsView, settingsSummary };

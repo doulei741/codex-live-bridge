@@ -52,7 +52,10 @@ export class Navigation {
     });
   }
   get workspaceKey() { return this.workspace; }
-  setOverrides(keys: typeof this.overrides) {
+  setOverrides(keys?: typeof this.overrides) {
+    if (!Array.isArray(keys?.workspaces) || !Array.isArray(keys?.conversations)) {
+      keys = { workspaces: [], conversations: [] };
+    }
     if (JSON.stringify(keys) === JSON.stringify(this.overrides)) return;
     this.overrides = keys;
     this.sidebarKey = '';

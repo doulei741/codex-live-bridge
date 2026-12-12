@@ -13,13 +13,15 @@ type Preview = { model: string; reasoningEffort: string; serviceTier: Tier; poli
 type Inherited = { [K in Exclude<keyof Choices, 'updatedAt'>]: { value: Choices[K]; from: Scope } };
 type Overrides = { activeScope: Scope; hasConversationOverride: boolean; hasWorkspaceOverride: boolean;
   overrideKeys: { workspaces: string[]; conversations: string[] } };
-export type SettingsSummary = Choices & Overrides & { effectiveModel: string; effectiveEffort: string; effectiveServiceTier: Tier;
-  targetWorkspaceKey: string; targetConversationKey: string | null };
+export type SettingsSummary = Choices & Partial<Overrides> & { effectiveModel: string; effectiveEffort: string; effectiveServiceTier: Tier;
+  targetWorkspaceKey?: string; targetConversationKey?: string | null };
 type Model = { slug: string; displayName: string; efforts: string[]; serviceTiers: Tier[];
   serviceTierMeta?: Partial<Record<Tier, { name?: string; description?: string }>> };
 export type SettingsPayload = Overrides & {
+  legacyServer?: boolean;
   scope: Scope;
-  target: { workspaceName: string; conversationLabel: string; canTargetWorkspace: boolean; canTargetConversation: boolean };
+  target: { workspaceKey: string; workspaceName: string; cwd: string; conversationKey: string | null;
+    conversationLabel: string; canTargetWorkspace: boolean; canTargetConversation: boolean };
   settings: Choices;
   scopeSettings: { [K in keyof Choices]: Choices[K] | 'inherit' };
   inherited: Inherited | null;
@@ -28,10 +30,33 @@ export type SettingsPayload = Overrides & {
   effectivePreview: Preview;
   scopePreview: Preview;
 };
+export type SettingsResult = SettingsPayload | {
+  settings: Choices; effectivePreview: Preview; availableModels?: Model[]; localConfig?: SettingsPayload['localConfig'];
+  target?: never;
+};
 type Target = { run_id?: string; workspace_key?: string };
 type SettingsPatch = { model?: string; reasoning_effort?: string; service_tier?: Speed | 'inherit';
   policy_mode?: Policy | 'inherit'; reset?: boolean };
-type Request = (args: Target & { scope?: Scope }, patch?: SettingsPatch) => Promise<SettingsPayload>;
+type Request = (args: Target & { scope?: Scope }, patch?: SettingsPatch) => Promise<SettingsResult>;
+
+// A running server can serve a newer ui.html from disk before it reconnects.
+function normalizeSettings(result: SettingsResult): SettingsPayload {
+  if (result?.target && result.scopeSettings) return result;
+  return {
+    legacyServer: true, scope: 'global', activeScope: 'global',
+    target: { workspaceKey: '', workspaceName: '', cwd: '', conversationKey: null, conversationLabel: '',
+      canTargetWorkspace: false, canTargetConversation: false },
+    settings: result.settings, scopeSettings: result.settings, inherited: null,
+    hasWorkspaceOverride: false, hasConversationOverride: false, overrideKeys: { workspaces: [], conversations: [] },
+    effectivePreview: result.effectivePreview, scopePreview: result.effectivePreview,
+    availableModels: result.availableModels || [], localConfig: result.localConfig || {},
+  };
+}
+
+function legacyPatch({ model, reasoning_effort, service_tier, policy_mode }: SettingsPatch): SettingsPatch {
+  return Object.fromEntries(Object.entries({ model, reasoning_effort, service_tier, policy_mode })
+    .filter(([, value]) => value !== undefined));
+}
 
 const effortLevels = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const tiers: Tier[] = ['default', 'priority', 'ultrafast'];
@@ -90,21 +115,23 @@ export function setupSettings(request: Request, onOverrides: (keys: Overrides['o
   function showSummary(next: SettingsSummary) {
     summary = next;
     version = next.updatedAt || 0;
-    setText(badge, names[next.activeScope]);
-    badge.dataset.scope = next.activeScope;
+    const activeScope = next.activeScope || 'global';
+    setText(badge, names[activeScope]);
+    badge.dataset.scope = activeScope;
     setText(triggerModel, next.effectiveModel);
     setText(triggerOptions, ' · ' + next.effectiveEffort + ' · ' + speedLabel(next.effectiveServiceTier));
     trigger.title = '派发设置：' + badge.textContent + ' · ' + triggerModel.textContent + triggerOptions.textContent
       + '（' + policies[next.policyMode][0] + '）';
     trigger.setAttribute('aria-label', trigger.title);
-    onOverrides(next.overrideKeys);
+    onOverrides(next.overrideKeys || { workspaces: [], conversations: [] });
   }
 
   function render() {
     model.disabled = busy || !details;
     for (const tab of tabs) {
       const scope = tab.dataset.scope as Scope;
-      const reason = scope === 'workspace' && !details?.target.canTargetWorkspace ? '请先选择工作区'
+      const reason = details?.legacyServer && scope !== 'global' ? '后台插件服务尚未重启，重连 Codex Live Bridge 后可启用按对话/工作区独立配置'
+        : scope === 'workspace' && !details?.target.canTargetWorkspace ? '请先选择工作区'
         : scope === 'conversation' && !details?.target.canTargetConversation ? '请选择有对话 ID 或线程 ID 的对话' : '';
       tab.disabled = busy || !details || !!reason;
       tab.title = reason;
@@ -151,7 +178,8 @@ export function setupSettings(request: Request, onOverrides: (keys: Overrides['o
     }
     if (!details || !choices || !conf) return;
     const { scope, target } = details;
-    const description = scope === 'conversation' ? '对话「' + target.conversationLabel + '」 · 未设项继承工作区或全局'
+    const description = details.legacyServer ? '全局默认（后台服务尚未重连，重连 Codex Live Bridge 插件后即可按对话/工作区独立配置）'
+      : scope === 'conversation' ? '对话「' + target.conversationLabel + '」 · 未设项继承工作区或全局'
       : scope === 'workspace' ? '工作区「' + target.workspaceName + '」 · 未设置项继承自全局' : '全局默认 · 适用于所有继承这些设置的工作区和对话';
     setText(scopeHint, '当前编辑：' + description);
     setText(reset, parent ? '恢复继承' : '恢复自动');
@@ -187,8 +215,11 @@ export function setupSettings(request: Request, onOverrides: (keys: Overrides['o
     render();
     setText(status, patch ? '保存中…' : '正在读取设置…');
     try {
-      const result = await request(scope ? { ...target, scope } : target, patch);
+      const response = patch && details?.legacyServer
+        ? await request({}, legacyPatch(patch))
+        : await request(scope ? { ...target, scope } : target, patch);
       if (token !== generation) return;
+      const result = normalizeSettings(response);
       // Retry only when a newer poll overtook this request. A restored file
       // can legitimately have an older timestamp on a fresh read.
       if (requestedVersion < version && (result.settings.updatedAt || 0) < version) return load(scope);
@@ -229,7 +260,7 @@ export function setupSettings(request: Request, onOverrides: (keys: Overrides['o
     if (next && (next.updatedAt || 0) < version) next = undefined;
     const changed = next && (summary?.updatedAt !== next.updatedAt || summary?.effectiveModel !== next.effectiveModel ||
       summary?.effectiveEffort !== next.effectiveEffort || summary?.effectiveServiceTier !== next.effectiveServiceTier ||
-      summary?.targetConversationKey !== next.targetConversationKey);
+      (summary?.targetConversationKey ?? null) !== (next.targetConversationKey ?? null));
     if (next) showSummary(next);
     if (changedTarget && (!next || !panel.hidden)) void load(defaultScope());
     else if (changed && !panel.hidden && !busy) void load(details?.scope);

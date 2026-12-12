@@ -162,6 +162,78 @@ for (const theme of ['light', 'dark']) {
   });
 }
 
+test('legacy settings keep global controls usable until the MCP server reconnects', async t => {
+  const { page, panel, nextPoll, deliver } = await openMonitor(t, browser, {}, { multi: true, initiallyHidden: true });
+  // Install the pre-scope contract before the first state snapshot.
+  await page.evaluate(() => {
+    const call = window.fixtureTool;
+    window.fixtureTool = async params => {
+      if (params.name === 'app_get_state') {
+        const result = await call(params);
+        const { activeScope, overrideKeys, targetWorkspaceKey, targetConversationKey,
+          hasWorkspaceOverride, hasConversationOverride, ...flat } = result.structuredContent.settingsSummary;
+        result.structuredContent.settingsSummary = flat;
+        return result;
+      }
+      if (params.name === 'app_update_settings') {
+        const allowed = ['model', 'reasoning_effort', 'service_tier', 'policy_mode'];
+        const unknown = Object.keys(params.arguments).find(key => !allowed.includes(key));
+        if (unknown) return { isError: true, content: [{ type: 'text', text: 'Unknown argument: ' + unknown }] };
+      } else if (params.name === 'app_get_settings') params = { ...params, arguments: {} };
+      else return call(params);
+      const { settings, localConfig, availableModels, effectivePreview } = (await call(params)).structuredContent;
+      return { content: [], structuredContent: { settings, localConfig, availableModels, effectivePreview } };
+    };
+  });
+  await panel.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { value: 'visible' });
+    Object.defineProperty(document, 'hidden', { value: false });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  const trigger = panel.locator('#settings-trigger');
+  const drawer = panel.locator('#settings-panel');
+  const model = drawer.locator('#settings-model');
+  const status = drawer.locator('#settings-status');
+  await trigger.locator('.trigger-options:not(:empty)').waitFor();
+  const initialScope = await trigger.locator('.trigger-scope').textContent();
+  await trigger.click();
+  await drawer.waitFor();
+  await status.filter({ hasText: '正在读取设置' }).waitFor({ state: 'detached' });
+  assert.equal(await status.textContent(), '');
+  assert.equal(initialScope, '全局');
+  assert.ok(await panel.locator('.workspace-group .sidebar-item').filter({ hasText: 'Release review' }).isVisible());
+  assert.deepEqual(await model.evaluate(el => Array.from(el.options, option => option.value)), ['auto', 'fixture-mini', 'fixture-full']);
+  assert.ok(await drawer.locator('[data-scope=global][aria-pressed=true]').isEnabled());
+  for (const scope of ['conversation', 'workspace']) {
+    const tab = drawer.locator('[data-scope=' + scope + ']');
+    assert.ok(await tab.isDisabled());
+    assert.equal(await tab.getAttribute('title'), '后台插件服务尚未重启，重连 Codex Live Bridge 后可启用按对话/工作区独立配置');
+  }
+  assert.equal(await drawer.locator('#settings-scope-hint').textContent(),
+    '当前编辑：全局默认（后台服务尚未重连，重连 Codex Live Bridge 插件后即可按对话/工作区独立配置）');
+  // A missing conversation key and a null one represent the same global settings.
+  await deliver(await nextPoll());
+  await nextPoll();
+  assert.equal(await page.evaluate(() => window.requests.filter(r => r.params?.name === 'app_get_settings').length), 1);
+  assert.ok(await model.isEnabled());
+  await model.selectOption('fixture-full');
+  await status.filter({ hasText: '已保存' }).waitFor();
+  assert.equal(await model.inputValue(), 'fixture-full');
+  for (const selector of ['[data-effort=ultra]', '[data-tier=priority]', '[data-policy=cap]', '#settings-reset']) {
+    const control = drawer.locator(selector);
+    assert.ok(await control.isEnabled());
+    await control.click();
+    await status.filter({ hasText: '已保存' }).waitFor();
+    if (selector !== '#settings-reset') assert.equal(await control.getAttribute('aria-pressed'), 'true');
+  }
+  assert.equal(await model.inputValue(), 'auto');
+  assert.deepEqual(await page.evaluate(() => window.requests.filter(r => r.params?.name === 'app_update_settings')
+    .map(r => r.params.arguments)), [
+    { model: 'fixture-full' }, { reasoning_effort: 'ultra' }, { service_tier: 'priority' }, { policy_mode: 'cap' },
+    { model: 'auto', reasoning_effort: 'auto', service_tier: 'auto', policy_mode: 'enforce' },
+  ]);
+});
+
 test('a new active run outside the workspace filter cannot redirect a settings edit', async t => {
   const { page, panel, store, call, live, deliver } = await openMonitor(t, browser, {}, { multi: true });
   const key = 'e:/qa project';
