@@ -1,6 +1,8 @@
 import type { RunSummary, RunDetail } from './turn';
 import type { TimelineEvent as NormalizedEvent } from './timeline';
 import { computeContextTelemetry } from '../src/usage.js';
+import { settingsTarget } from '../src/settings-view.js';
+import { demoSettings } from './settings';
 
 export function demoHistory() {
   const demoPages = new Map<string, {detail: RunDetail; events: NormalizedEvent[]}>();
@@ -158,7 +160,9 @@ export function demoHistory() {
   demoPages.set(followup.runId, { detail: followup, events: [{ seq: 1, ts: followup.finishedAt!, kind: 'agent_message',
     data: { text: followup.finalOutput } }] });
   for (const page of demoPages.values()) page.detail.eventCount = page.events.at(-1)?.seq || 0;
-  return demoPages;
+  const settings = demoSettings({ workspaceKey: settingsTarget({}, external).workspaceKey,
+    conversationKey: settingsTarget({}, robot).conversationKey });
+  return { pages: demoPages, settings };
 }
 
 export function demoCompact(run: RunSummary) {

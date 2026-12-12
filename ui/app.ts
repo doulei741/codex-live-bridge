@@ -1,7 +1,7 @@
 import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextprotocol/ext-apps';
 import { looseObject, boolean, optional } from 'zod/mini';
 import { button, clockDuration, element, setText, type TimelineEvent } from './timeline';
-import { setupSettings, demoSettings, type SettingsSummary, type SettingsPayload } from './settings';
+import { setupSettings, type SettingsSummary, type SettingsPayload } from './settings';
 import { PollLoop } from './poll-loop.js';
 import { buildThreadReport, contextRemindText, fileUri, formatContextUsage, modelContext } from './ui-utils.js';
 import { compact } from '../src/usage.js';
@@ -28,7 +28,7 @@ const pendingCompactions = new Set<string>();
 let compactError: { threadId: string; message: string } | undefined;
 const filters = Array.from(document.querySelectorAll<HTMLButtonElement>('.filter-pill'));
 const app = new App({ name: 'Codex Bridge', version: '2.0.0' }, {});
-const nav = new Navigation(id => selectRun(id, true));
+const nav = new Navigation(id => selectRun(id, true), () => { render(); refresh(); });
 const views = new Map<string, Turn>();
 let selectedId: string | null = null;
 let current: Thread | undefined;
@@ -36,7 +36,8 @@ let runs: RunSummary[] = [];
 let pinned = false;
 let lastLive: string | undefined;
 let connected = false;
-let demo: ReturnType<typeof demoHistory> | undefined;
+let demo: ReturnType<typeof demoHistory>['pages'] | undefined;
+let readDemoSettings: ReturnType<typeof demoHistory>['settings'] | undefined;
 let hostSupportsAuxPane = false;
 let stopping: string | null = null;
 let filter = 'all';
@@ -44,13 +45,13 @@ let query = '';
 let autoScroll = true;
 let frame = 0;
 let timer: number | undefined;
-const readDemoSettings = demoSettings();
-const updateSettings = setupSettings(async patch => {
-  if (demo) return readDemoSettings(patch);
-  const res = await app.callServerTool({ name: patch ? 'app_update_settings' : 'app_get_settings', arguments: patch || {} });
+const settings = setupSettings(async (target, patch) => {
+  if (demo && readDemoSettings) return readDemoSettings(target, demo.get(target.run_id || '')?.detail, patch);
+  const res = await app.callServerTool({ name: patch ? 'app_update_settings' : 'app_get_settings',
+    arguments: { ...target, ...patch } });
   if (res.isError || !res.structuredContent) throw new Error('宿主未返回设置');
   return res.structuredContent as SettingsPayload;
-});
+}, keys => nav.setOverrides(keys));
 
 const feedbackTimers = new WeakMap<HTMLElement, ReturnType<typeof setTimeout>>();
 function feedback(el: HTMLElement, message: string) {
@@ -230,6 +231,13 @@ function render(page?: Page) {
   const thread = current;
   const target = thread && primary(thread);
   nav.render(thread);
+  // A page can be for an earlier turn whose events are still loading.
+  // Only the primary turn owns the dispatch preview.
+  const summary = page?.selectedRun?.runId === target?.runId ? page?.settingsSummary : undefined;
+  const runId = target?.runId || selectedId;
+  const filtered = nav.workspaceKey && (!runId || thread?.workspaceKey === nav.workspaceKey);
+  settings.setTarget({ ...(runId && { run_id: runId }), ...(filtered && { workspace_key: nav.workspaceKey }) },
+    [target?.conversationId, target?.threadId, target?.cwd], summary);
   renderContext(thread);
   setText(title, thread?.title || '等待 Gemini 派发任务');
   title.title = thread ? thread.cwd + ' · ' + thread.title : '';
@@ -301,12 +309,12 @@ function selectRun(id: string, pin: boolean) {
 function applyPage(page: Page) {
   runs = page.runs;
   nav.load(runs);
-  const newest = nav.threads.find(t => t.active);
+  const newest = nav.visible.find(t => t.active);
   current = nav.find(selectedId) || nav.find(page.selectedRun?.runId);
   if (!pinned && newest && newest.id !== lastLive) current = newest;
+  if (current) nav.reveal(current);
   lastLive = newest?.id;
   selectedId = current ? primary(current).runId : null;
-  updateSettings(page.settingsSummary);
   hostSupportsAuxPane = !!page.hostSupportsAuxPane;
   render(page);
   // PollLoop drains unfinished historical pages immediately. Only the primary
@@ -322,7 +330,7 @@ const poll = new PollLoop({
     const id = pending?.runId || selectedId;
     const view = id && views.get(id);
     const res = await app.callServerTool({ name: 'app_get_state', arguments: {
-      selected_run_id: id || undefined, after_seq: view?.cursor || 0, limit: 200,
+      selected_run_id: id || undefined, workspace_key: nav.workspaceKey || undefined, after_seq: view?.cursor || 0, limit: 200,
       wait_ms: pending ? 0 : wait, known_run_count: runs.length, known_status: view?.detail?.status,
     } }, { signal });
     if (res.isError || !res.structuredContent) throw new Error('无法获取对话');
@@ -445,14 +453,13 @@ $('btn-jump-live').addEventListener('click', () => {
 });
 
 function loadDemoMode() {
-  demo = demoHistory();
+  const history = demoHistory();
+  demo = history.pages;
+  readDemoSettings = history.settings;
   document.documentElement.dataset.theme = new URLSearchParams(location.search).get('theme') === 'dark' ? 'dark' : 'light';
   setText($('conn-state'), '本地预览');
   runs = Array.from(demo.values(), p => p.detail);
   nav.load(runs);
-  const initial = readDemoSettings();
-  updateSettings({ ...initial.settings, effectiveModel: initial.effectivePreview.model, effectiveEffort: initial.effectivePreview.reasoningEffort,
-    effectiveServiceTier: initial.effectivePreview.serviceTier });
   selectRun('run-live-1', false);
 }
 async function bootstrap() {
@@ -473,7 +480,6 @@ async function bootstrap() {
   app.ontoolresult = (result: any) => {
     const sc = result?.structuredContent;
     if (!sc) return;
-    updateSettings(sc.settingsSummary);
     const id = sc.activeRunId || sc.selectedRun?.runId;
     if (id && (sc.action === 'started' || !selectedId)) selectRun(id, false);
     else refresh();

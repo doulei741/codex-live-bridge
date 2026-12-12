@@ -110,17 +110,20 @@ test('concurrent CLI activity is selectable from both layouts, read-only, and ti
   assert.equal(await panel.locator('#btn-kill').isEnabled(), true);
 });
 
-test('settings controls dispatch partial RPC updates and sync across a held poll and another pane', async t => {
-  const { page, panel, nextPoll, deliver, call } = await openMonitor(t, browser);
+test('global settings controls dispatch partial RPC updates and sync across a held poll and another pane', async t => {
+  const { page, panel, nextPoll, deliver, call, live } = await openMonitor(t, browser);
   const pending = await nextPoll();
   const trigger = panel.locator('#settings-trigger');
   await trigger.click();
+  const scope = value => panel.locator(`#settings-scopes [data-scope="${value}"]`);
+  assert.ok(await scope('conversation').isDisabled());
+  await scope('global').click();
   const model = panel.locator('#settings-model');
   await model.selectOption('fixture-mini');
   await trigger.filter({ hasText: 'fixture-mini' }).waitFor();
   assert.ok(await panel.locator('[data-effort=ultra]').isDisabled());
   const tier = value => panel.locator(`#settings-tiers [data-tier="${value}"]`);
-  assert.deepEqual(await panel.locator('#settings-tiers button').allTextContents(), ['自动', '标准', '快速', '超快']);
+  assert.deepEqual(await panel.locator('#settings-tiers button:visible').allTextContents(), ['自动', '标准', '快速', '超快']);
   assert.equal(await tier('ultrafast').isDisabled(), true);
   await panel.locator('[data-effort=high]').click();
   await tier('priority').click();
@@ -130,7 +133,8 @@ test('settings controls dispatch partial RPC updates and sync across a held poll
   await trigger.filter({ hasText: 'fixture-mini · medium · 标准' }).waitFor();
   await panel.locator('#settings-status').filter({ hasText: '已保存' }).waitFor();
   assert.deepEqual(await page.evaluate(() => window.requests.filter(r => r.params?.name === 'app_update_settings').map(r => r.params.arguments)),
-    [{ model: 'fixture-mini' }, { reasoning_effort: 'high' }, { service_tier: 'priority' }, { policy_mode: 'cap' }]);
+    [{ model: 'fixture-mini' }, { reasoning_effort: 'high' }, { service_tier: 'priority' }, { policy_mode: 'cap' }]
+      .map(patch => ({ scope: 'global', run_id: live.runId, ...patch })));
   await deliver(pending);
   assert.match(await trigger.textContent(), /fixture-mini · medium · 标准/);
   const fresh = await nextPoll();

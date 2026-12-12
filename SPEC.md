@@ -25,11 +25,13 @@ Paths below are relative to the plugin checkout.
   - `src/codex-runner.js`
   - `src/external-session-watcher.js` tails persisted CLI sessions.
   - `src/settings-store.js` loads shared policy and the model catalog. Both stores use `src/atomic-json.js` for atomic publication.
+  - `src/workspace-key.js`, `src/settings-scopes.js` and `src/settings-view.js` share identity, inheritance and preview data between the server and standalone monitor.
   - `src/run-store.js`
   - `src/mcp-server.js`
   - `src/usage.js` formats token telemetry for the UI and the model-facing wait result.
   - `test/event-parser.test.js`
   - `test/run-store.test.js`
+  - `test/settings-store.test.js`
   - `test/mcp-server.test.js`
   - `test/codex-runner.test.js` and `test/ui-utils.test.js`
 - **Build & Install Scripts**:
@@ -44,7 +46,7 @@ Paths below are relative to the plugin checkout.
 
 ### 3.1 Model & Safety Guardrails
 - Resolve model, reasoning effort and service tier at run start. Read top-level quoted scalars from `$CODEX_HOME/config.toml`, or `~/.codex/config.toml` when `CODEX_HOME` is unset. Ignore unrelated keys, comments, profiles, and unavailable or malformed settings.
-- Shared settings default to `{ model: 'auto', reasoningEffort: 'auto', serviceTier: 'auto', policyMode: 'enforce', updatedAt: null }`. Older settings files without a tier retain their other preferences. Atomic partial updates serialize across processes. Both RPC reads and dispatch check for changes immediately.
+- Resolve **Global → Workspace → Conversation** independently for model, effort, speed and policy before applying the dispatch rules below. An explicit child `auto` delegates that field to ordinary dispatch even when its parent supplies a fixed value. A missing child field follows its parent.
 - The ordinary model order is explicit → local → `gpt-6.2-sol`. The ordinary effort order is explicit → `max_effort` environment → local → `high` (review) or `medium` (exec). The runner accepts `extra_high` as an alias for `xhigh`.
 - The ordinary speed order is explicit non-auto `service_tier` → local top-level `service_tier` → `default`. Normalize `standard` to `default` and `fast` to `priority`.
 - Enforce mode puts each non-auto plugin field first. Cap mode pins a non-auto model and caps effort and speed independently. A speed cap can only lower the ordinary tier, ordered `default < priority < ultrafast`. Default mode inserts each non-auto plugin field immediately after its explicit argument. Auto delegates that field to the ordinary order.
@@ -65,6 +67,20 @@ Paths below are relative to the plugin checkout.
 - Always pass `--json` and `--skip-git-repo-check` (unless `skipGitRepoCheck === false`).
 - `ephemeral` defaults to `false` so Codex persists the session and `codex resume <thread_id>` works.
 - Timeout defaults to `600000` ms (clamped `5000..1800000`).
+
+#### Scoped settings and identity
+
+`${dataDir}/settings.json` keeps global fields at the top level. Defaults are `{ model: 'auto', reasoningEffort: 'auto', serviceTier: 'auto', policyMode: 'enforce', updatedAt: null }`. Flat v1/v2 files load without migration, including files without a speed. A global-only file can stay flat. With overrides the file also contains two maps.
+
+| Map | Key | Optional display metadata |
+| --- | --- | --- |
+| `workspaces` | Full normalized path, e.g. `e:/repo/app` | `label`, `cwd` |
+| `conversations` | `conv:<workspaceKey>::<conversationId>` or `thread:<threadId>` | `label`, `workspaceKey` |
+
+- `normalizeWorkspacePath(cwd)` returns `{ key, name, normalized }`. Collapse dot segments and remove trailing separators except at roots. Use forward slashes and lowercase keys for Windows drive and UNC paths. Preserve POSIX case. Display names do not participate in identity.
+- Trim identifiers and prefer the workspace-qualified host conversation ID. Fall back to a matching thread override when the preferred entry is absent. With neither identifier available, only workspace and global values apply. Saving the preferred key with its thread alias promotes any thread-only entry, preserves untouched fields and removes the duplicate alias.
+- Each override stores one or more validated setting fields, optional metadata and `updatedAt`. `SettingsStore.read()` and `update(fields)` retain their global interface. `readAll()` returns `{ global, workspaces, conversations, updatedAt }`. `resolveForTarget({ cwd, workspaceKey, conversationId, threadId })` returns the effective values, their sources and parent values for editing.
+- `updateScope({ scope, key, patch, reset, metadata, aliasThreadKey })` merges the supplied fields under the cross-process write lock. For child scopes, `inherit` or `null` removes a field and `reset: true` clears the entry. Remove an entry when its last setting disappears. Global fields reject both inheritance markers. Each atomic write advances the top-level timestamp monotonically and keeps the 200 most recently updated entries in each map. Reads and dispatches check for changed snapshots.
 
 ### 3.2 Normalized Event Schema (`src/event-parser.js`)
 
@@ -129,19 +145,27 @@ The store persists details and events in `${dataDir}/runs/<runId>.json`. Publica
 
 Data structures:
 ```ts
+type SettingsScope = 'global' | 'workspace' | 'conversation';
 interface RunSummary {
   runId: string;
   source: 'bridge' | 'external';
   externalReadOnly?: boolean;
   ephemeral?: boolean; // A temporary thread ID is usable for tracing this run only.
   activityPreview?: string;
-  configSource?: { modelSource: string; effortSource: string; requestedModel?: string; requestedEffort?: string; capabilityClampedFrom?: string };
+  configSource?: {
+    modelSource: string; effortSource: string; serviceTierSource?: string;
+    requestedModel?: string; requestedEffort?: string; requestedServiceTier?: string;
+    capabilityClampedFrom?: string; serviceTierClampedFrom?: string;
+    modelScope?: SettingsScope; effortScope?: SettingsScope; serviceTierScope?: SettingsScope;
+    settingsScope?: SettingsScope;
+  };
   title: string;
   conversationId?: string | null;
   conversationTitle?: string | null;
   mode: 'exec' | 'review' | 'compact';
   model: string;
   reasoningEffort: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
+  serviceTier: 'default' | 'priority' | 'ultrafast' | '';
   sandbox: 'workspace-write' | 'read-only';
   cwd: string;
   status: 'running' | 'completed' | 'failed' | 'killed' | 'timed_out';
@@ -202,7 +226,8 @@ Requirements:
 
 ### 3.4 Codex Runner (`src/codex-runner.js`)
 
-- Exports `resolveCodexBinary()`, `readLocalCodexConfig()`, `clampReasoningEffort(effort, fallback)`, `isValidResumeThreadId()`, `startCodexRun({ runStore, ...options })`, and `killRun(runId)`.
+- `startCodexRun` and `startCodexCompact` forward optional `fieldScopes` to `resolveExecutionConfig`. When a field comes from `plugin_enforce`, `plugin_cap` or `plugin_default`, record the field's scope in `configSource`. The most specific applied scope, including the policy that governed the choice, becomes `settingsScope`. Explicit requests and capability adjustments remain visible.
+- The runner also exports `resolveCodexBinary()`, `readLocalCodexConfig()`, `clampReasoningEffort(effort, fallback)`, `isValidResumeThreadId()` and `killRun(runId)`.
 - For follow-up work, pass the prior `threadId` as `resume_thread_id`. Each invocation creates its own bridge run, tracks `resumedFromThreadId`, and passes the prompt on stdin. A missing or expired Codex session surfaces as a failed run. Use persistent sessions for work that needs a follow-up.
 - Both fresh and resumed execs pass `-c service_tier="<resolved>"`, including an explicit `default` to override a faster local default. Fresh runs set the sandbox and working directory with exec flags. Resumed runs use `codex exec resume --json --model <model> -c model_reasoning_effort="<effort>" -c service_tier="<resolved>" -c sandbox_mode="<sandbox>" -o <file> [--skip-git-repo-check] [--ephemeral] <thread_id> -`, with the working directory supplied to `spawn`.
 - Supports dependency injection (`spawnImpl` or `codexBinOverride`) for deterministic unit & integration tests without invoking live OpenAI APIs!
@@ -225,14 +250,30 @@ Stdio JSON-RPC 2.0 MCP server supporting:
   2. `codex_wait` (required: `run_id`, optional: `wait_timeout_ms`).
   3. `codex_status` (optional: `run_id`).
   4. `codex_kill` (required: `run_id`).
-  5. `app_get_state` (app-only) accepts an optional `selected_run_id`, `after_seq`, `limit`, `known_run_count`, `known_status`, and integer `wait_ms` (default 0, clamped to 0–2500). Pending events, changed selection/count/status, or an absent requested run return immediately. After a wake, rebuild the snapshot so the sidebar sees lifecycle changes. Large pages observe a 384 KiB event budget and always return at least the next available event. Follow `hasMore` with `nextSeq`.
+  5. `app_get_state` (app-only) accepts an optional `selected_run_id`, `workspace_key`, `after_seq`, `limit`, `known_run_count`, `known_status`, and integer `wait_ms` (default 0, clamped to 0–2500). Pending events, changed selection/count/status, or an absent requested run return immediately. After a wake, rebuild the snapshot so the sidebar sees lifecycle changes. Large pages observe a 384 KiB event budget and always return at least the next available event. Follow `hasMore` with `nextSeq`.
   6. `app_kill_run` (`_meta: { ui: { visibility: ["app"] } }`).
   7. `app_clear_finished` (`_meta: { ui: { visibility: ["app"] } }`).
-  8. `app_get_settings` and `app_update_settings` are app-only. Both return `{ settings, localConfig, availableModels, effectivePreview }`. The update accepts a partial object with `model`, `reasoning_effort`, `service_tier` and `policy_mode`. Both the update and `codex_start` accept optional `service_tier` values `auto`, `default`, `standard`, `priority`, `fast` and `ultrafast`. Invalid arguments return RPC error `-32602` before saving settings or starting a child.
+  8. `app_get_settings` and `app_update_settings` are app-only. Both accept optional `scope`, `run_id`, `cwd`, `workspace_key`, `conversation_id` and `thread_id`. The update also accepts `label`, `reset` and any subset of `model`, `reasoning_effort`, `service_tier` and `policy_mode`. Unknown update arguments are invalid. Both updates and `codex_start` accept speeds `auto`, `default`, `standard`, `priority`, `fast` and `ultrafast`. Only child settings updates accept `inherit`.
   9. `codex_compact` accepts `thread_id` or a `run_id` with a persistent Codex thread, plus optional `cwd`, `conversation_id`, `conversation_title` and `wait_timeout_ms`. It inherits missing dispatch metadata from the latest run on that thread. The default wait is 120 s, capped at 150 s. Zero returns `{ action: 'compacting', activeRunId, threadId, run }` immediately. A positive wait returns `{ action: 'compacted', activeRunId, threadId, timedOutWaiting, run, context }`. Check `timedOutWaiting` and `run.status` for the actual outcome. Continue a timed-out wait with `codex_wait`.
   10. `app_compact_thread` is app-only, accepts the same target IDs, starts compaction asynchronously and returns the immediate result above. Either tool rejects a missing or invalid target with RPC error `-32602`. A running turn, including a live external CLI turn or compaction, returns a tool error with `isError: true` and `structuredContent: { run: null, errorCode: 'THREAD_BUSY' }`. A finished external thread can be compacted.
-- `effectivePreview.serviceTier` is the speed of a new exec with automatic arguments. The `settingsSummary` in `app_get_state` and `codex_start` distinguishes the stored `serviceTier` from `effectiveServiceTier`. Start and wait headers report the actual run’s model, effort and `speed=<tier>` and disclose applied policy or model limits.
+- For a resumed start or compaction, use the latest persistent thread's working directory and conversation ID when the caller omits them. A new dispatch without a working directory uses the server's current directory. Apply the current settings to that target. Start and wait headers report actual model, effort and `speed=<tier>`. When a child policy or value applies, policy feedback names the workspace or conversation scope. Global feedback retains its original wording.
 - Size safety: `structuredContent` returned from `codex_start` MUST stay compact (< 256 KiB, well under Antigravity's 1 MiB trajectory cap).
+
+#### Settings requests and responses
+
+Resolve a supplied `run_id` using the run and its latest persistent thread identifiers. Explicit target fields take precedence. Resolve relative working directories against the server's current directory. Without a requested scope, edit the most specific addressable scope, falling back to global for untargeted calls. Reject a targeted update that would otherwise fall through to global. An unknown run, unsupported scope, missing workspace or conversation key for an explicit child scope, or invalid update returns RPC error `-32602` before writing.
+
+Both tools return `localConfig` and `availableModels` alongside the following fields.
+
+| Fields | Meaning |
+| --- | --- |
+| `scope`, `target` | Edited scope and target keys, display names, working directory, `canTargetWorkspace` and `canTargetConversation`. |
+| `settings`, `fieldScopes`, `activeScope` | Merged settings for this target, source of each field and most specific existing override (global if none). |
+| `scopeSettings`, `inherited` | Raw edited values with `inherit` for absent fields, and parent `{ value, from }` per field. Global has no parent. |
+| `effectivePreview`, `scopePreview` | Automatic exec previews for the whole target and for the edited scope plus its parents. Editing global settings excludes both child scopes from the latter. |
+| `hasWorkspaceOverride`, `hasConversationOverride`, `overrideKeys` | Indicators for this target and arrays of all customized workspace and conversation keys. |
+
+`app_get_state` and `codex_start` include a `settingsSummary` for the selected run or dispatch target. With only a workspace filter, the monitor gets that workspace's summary. The summary includes merged settings, `effectiveModel`, `effectiveEffort`, `effectiveServiceTier`, `activeScope`, `targetWorkspaceKey`, `targetConversationKey`, both override indicators and `overrideKeys`.
 
 ### 3.6 Monitor
 
@@ -240,7 +281,9 @@ Stdio JSON-RPC 2.0 MCP server supporting:
 - `ui/threads.js` groups runs into connected components. A nonempty conversation ID joins turns in the same normalized workspace. Codex thread and resume IDs connect turns transitively. Titles label conversations. The oldest retained run identifies a group, and its turns read oldest first.
 - The workspace filters use full normalized paths. Basenames label workspace groups and tooltips show the full paths. The active strip spans workspaces at every width. The sidebar appears at 780 px, with compact selectors below that breakpoint.
 - Each turn has a prompt bubble, execution rail, Markdown reply and action footer. Prompts of up to eight lines appear in full. Longer prompts start with six complete lines. An open rail mounts command output only for visible, expanded commands, including those opened automatically for active commands and nonzero exits. Timers and polling pause when hidden. Revealing the pane starts an immediate read.
-- The top-bar pill shows effective model, effort and speed. Its drawer adds policy to the preview. The speed buttons are 自动 / 标准 / 快速 / 超快, with capability-aware disabling and catalog descriptions in native tooltips. A save applies to the next dispatch. Running cards, sidebar rows and turn headers show the run’s own model, effort and speed. Markdown exports include all three per turn. Both demo themes provide concurrent bridge/external examples and in-memory settings.
+- The top-bar pill shows the target's active scope and effective model, effort and speed. Changing the selection or workspace filter refreshes the open drawer. The sidebar marks custom workspace and conversation settings. The drawer opens at the most specific override, otherwise at the most specific available scope. Disable tabs that lack a target.
+- **当前对话** and **当前工作区** offer per-field **继承** and a **恢复继承** reset when customized. **全局默认** offers **恢复自动** to restore the three automatic choices and Enforce. The preview includes the edited scope and policy. Disable unsupported effort and speed options using that scope's resolved model, including an inherited model. Running cards, sidebar rows, turn headers and Markdown exports retain the actual model, effort and speed of each turn.
+- Both demo themes use in-memory settings. The **roadshow-ppt** workspace overrides speed with `priority`. **检查轨迹回放** overrides model and effort with `gpt-6.2-sol` and `high`. Reloading restores the seeded values.
 
 - Keep a timeline node per item or standalone sequence. Merge phases by item ID. Preserve command expansion, selected output text and output scroll during incremental updates. A generation identifies the selected run and invalidates requests after a switch or stop.
 - Render the supported Markdown subset for messages and final answers. Escape user content before emitting headings, lists, emphasis, inline code and copyable fenced code. Keep shell wrappers available in command details, tooltips, copy and export.
@@ -249,6 +292,8 @@ Stdio JSON-RPC 2.0 MCP server supporting:
 - Only offer `updateModelContext` when advertised. It attaches a concise summary of the selected run for the next conversation turn. File viewing uses the SDK request mechanism with the Antigravity `toggle-aux-pane` method, `fileView`, a file URI and a validated result. The server relays the client's negotiated `com.google.antigravity/ui` aux-pane entrypoint in `hostSupportsAuxPane`; the view also checks its host capabilities. Other hosts can still read the changed paths. [Antigravity MCP Apps](https://antigravity.google/docs/mcp-apps/)
 
 ### 3.7 Implementation choices
+
+- Reuse the bridge’s workspace normalizer, write lock and atomic JSON snapshots. The MIT-licensed CommonJS [nconf provider](https://github.com/indexzero/nconf/blob/master/lib/nconf/provider.js) supports [layered stores](https://github.com/indexzero/nconf/blob/master/README.md). Its default colon-separated names conflict with literal Windows and conversation keys, and its [runtime dependencies](https://github.com/indexzero/nconf/blob/master/package.json) include `ini` and `yargs`. Reviewed [1.0.0-beta.2, April 2025](https://github.com/indexzero/nconf/releases).
 
 - Native compaction uses the installed Codex app-server over stdio on all supported platforms. The bridge uses the upstream lifecycle and the monitor’s existing MCP Apps SDK for host reminders. Both upstream projects publish protocol implementations and tests. [App-server protocol and setup](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md) · [Native compaction tests](https://github.com/openai/codex/blob/main/codex-rs/app-server/tests/suite/v2/compaction.rs) · [MCP Apps context-update examples](https://github.com/modelcontextprotocol/ext-apps/blob/main/src/app.examples.ts)
 
@@ -264,13 +309,15 @@ Stdio JSON-RPC 2.0 MCP server supporting:
 
 ### 3.8 Context measurements and native compaction · 上下文统计与原生压缩
 
-The model catalog exposes raw `contextWindow`, `effectiveContextWindowPercent` (default 95), `effectiveContextWindow` (rounded down) and optional `autoCompactTokenLimit`. For a snapshot of current occupancy, read the **last** token usage in the rollout or native app-server notification. The reported model context window takes precedence over the catalog’s effective window. An exec completion can estimate occupancy from that turn’s input plus output. Older snapshots and unknown windows can have `context: null`.
+The model catalog exposes raw `contextWindow`, `effectiveContextWindowPercent` (default 95), `effectiveContextWindow` (rounded down) and optional `autoCompactTokenLimit`. The fallback catalog includes `gpt-6.3-astra` with a 272,000-token window and 258,400 effective tokens. For a snapshot of current occupancy, read the **last** token usage in the rollout or native app-server notification. The reported model context window takes precedence over the catalog’s effective window. An exec completion can estimate occupancy from that turn’s input plus output. Older snapshots and unknown windows can have `context: null`.
 
 Rollouts for bridge-owned threads supply only telemetry. External CLI rollouts also supply timeline events. The raw `compacted` marker and its matching `ContextCompaction` completion represent one compaction. Persistent exec runs refresh from disk at completion, and waits and compactions can read the latest thread measurement directly, independently of watcher polling.
 
 Historical runs retain their own measurements. When compaction succeeds before a fresh token count is available, the meter shows a pending reading. An ephemeral run can show estimated pressure and recommend a fresh thread. Manual compaction and same-thread reminders require a persistent target.
 
 `startCodexCompact` starts `codex app-server --listen stdio://`, initializes the connection, resumes the target with `excludeTurns: true`, and calls `thread/compact/start`. Its read-only bridge run groups immediately with the same thread. The client matches replies by ID and notifications by method, tracks compaction items and token updates, and finalizes on `turn/completed`. The native timeout defaults to 180 s (5–600 s). Cancellation, failure and timeout terminate the child. When readings exist, the final event and reply report before/after occupancy.
+
+For scoped compaction the latest persistent profile supplies the requested values. Apply the resolved policy and model limits before passing `model`, `serviceTier` and `config.model_reasoning_effort` to [thread/resume](https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/schema/typescript/v2/ThreadResumeParams.ts).
 
 `codex_wait` and per-run `codex_status` return `context` and nullable `contextAdvisory`. The text surfaces `CONTEXT_WARNING` at 70% and `CONTEXT_CRITICAL` at 85%, using usage rounded to one decimal place and capped at 100%. Resumed `codex_start` also surfaces existing pressure. After compaction, resume the same Codex thread ID.
 
@@ -282,10 +329,11 @@ Historical runs retain their own measurements. When compaction succeeds before a
 2. `npm test` (`node --test`) passes 100% with zero skipped tests, covering:
    - Real `codex-cli 0.171.0` JSONL samples, split UTF-8 chunks, malformed/non-JSON diagnostic lines, 64 KiB truncation, unknown item types.
    - Concurrent runs, cursor pagination (`after_seq`), persistence reload + stale-running recovery, `clearFinishedRuns` preserving active runs, idempotent kill/timeout/close races.
+   - Flat settings compatibility, per-field inheritance, thread alias promotion, pruning, concurrent writes and dispatch isolation across conversations, workspaces, resume and compaction.
    - Long-poll wakeup, bounded timeout and cleanup, backlog draining, local config precedence, resume arguments, item timing, retry and recovery of locked snapshots, Markdown escaping, report generation, and polling-generation races.
    - End-to-end MCP JSON-RPC stdio flow: `initialize`, `resources/list`, `resources/read`, `tools/list` (`_meta` verification), `codex_start({})` monitor-only mode, `codex_start({ prompt, cwd })` → `app_get_state` incremental streaming → `codex_wait` final result, and `app_kill_run` live termination.
 3. Installation tests use a checkout without `node_modules`, a temporary installation and an MCP handshake. The GitHub Actions matrix builds and tests on Windows, macOS and Ubuntu with Node 20.
-4. Check the built monitor in narrow (360–520 px) and wide (780 px and up) layouts in light and dark themes. `npm run test:browser` exercises delayed replies, host capabilities, selection and inner scroll in the built iframe using Playwright's Chromium driver. [Chromium driver](https://github.com/microsoft/playwright/blob/v1.58.2/packages/playwright-core/src/server/chromium/chromium.ts)
+4. Verify scope switches, independent changes and resets, and no horizontal overflow at 360, 520, 780 and 1024 px in light and dark themes. `npm run test:browser` also exercises delayed replies, host capabilities, selection and inner scroll in the built iframe using Playwright's Chromium driver. [Chromium driver](https://github.com/microsoft/playwright/blob/v1.58.2/packages/playwright-core/src/server/chromium/chromium.ts)
 5. `node scripts/bench.mjs` reports uncompressed HTML size, post-GC heap delta for 50 runs × 200 events with 1 KiB command output, and p50/p95/max latency across 32 timestamped JSONL records through the stdio server.
 
 ### Local v2 release measurements before speed-tier support

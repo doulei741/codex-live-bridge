@@ -21,6 +21,90 @@ async function verifyWidth(page, width) {
 }
 
 for (const theme of ['light', 'dark']) {
+  test(`scoped dispatch follows selection, inheritance and reset at every width in ${theme} mode`, async t => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    t.after(() => page.close());
+    const demo = pathToFileURL(path.join(__dirname, '../dist/ui.html'));
+    demo.search = 'demo=1&theme=' + theme;
+    const trigger = page.locator('#settings-trigger');
+    const panel = page.locator('#settings-panel');
+    const tab = scope => panel.locator(`[data-scope="${scope}"]`);
+    const reset = panel.locator('#settings-reset');
+    const model = panel.locator('#settings-model');
+    const workspace = page.locator('.workspace-filter:visible');
+    const speed = tier => panel.locator(`[data-tier="${tier}"]`);
+    const preview = panel.locator('#settings-preview');
+    async function checkTrigger(scope, config) {
+      const badge = trigger.locator('.trigger-scope');
+      assert.equal(await badge.getAttribute('data-scope'), scope);
+      assert.equal(await badge.textContent(), { global: '全局', workspace: '工作区', conversation: '对话' }[scope]);
+      assert.ok((await trigger.textContent()).endsWith(config), await trigger.textContent());
+    }
+    for (const width of [360, 520, 780, 1024]) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.goto(demo.href);
+      await trigger.filter({ hasText: 'gpt-6.3-astra' }).waitFor();
+      await checkTrigger('global', 'gpt-6.3-astra · ultra · 标准');
+      if (width >= 780) {
+        const dot = '[title="已设置独立派发配置"]';
+        assert.equal(await page.locator('.workspace-name').filter({ hasText: 'roadshow-ppt' }).locator(dot).count(), 1);
+        assert.equal(await page.locator('.sidebar-item').filter({ hasText: '检查轨迹回放' }).locator(dot).count(), 1);
+      }
+      await trigger.click();
+      assert.deepEqual(await panel.locator('#settings-scopes button').allTextContents(), ['当前对话', '当前工作区', '全局默认']);
+      assert.equal(await tab('conversation').getAttribute('aria-pressed'), 'true');
+      assert.ok(await reset.isDisabled());
+      assert.equal(await model.inputValue(), 'inherit');
+      assert.match(await model.locator('option').first().innerText(), /继承上级.*gpt-6.3-astra/);
+      assert.equal(await panel.locator('[data-effort=inherit]').getAttribute('title'), '继承全局：ultra');
+      await verifyWidth(page, width);
+
+      await workspace.selectOption('/work/roadshow-ppt');
+      await checkTrigger('workspace', 'gpt-6.3-astra · ultra · 快速');
+      assert.equal(await tab('workspace').getAttribute('aria-pressed'), 'true');
+      assert.match(await panel.locator('#settings-scope-hint').innerText(), /roadshow-ppt/);
+      assert.match(await preview.innerText(), /^此工作区下次调用生效/);
+      await model.selectOption('gpt-6.1-terra');
+      await tab('conversation').click();
+      assert.equal(await model.inputValue(), 'inherit');
+      assert.ok(await speed('ultrafast').isDisabled());
+      assert.ok(await panel.locator('[data-effort=ultra]').isDisabled());
+      assert.equal(await speed('inherit').getAttribute('title'), '继承工作区：快速');
+      await verifyWidth(page, width);
+
+      await workspace.selectOption('/work/robot-sim');
+      await checkTrigger('conversation', 'gpt-6.2-sol · high · 标准');
+      assert.equal(await tab('conversation').getAttribute('aria-pressed'), 'true');
+      assert.match(await panel.locator('#settings-scope-hint').innerText(), /检查轨迹回放/);
+      assert.equal(await panel.getByRole('button', { name: '继承', exact: true }).count(), 3);
+      await speed('priority').click();
+      await checkTrigger('conversation', 'gpt-6.2-sol · high · 快速');
+      await tab('global').click();
+      assert.match(await preview.innerText(), /^全局默认下次调用生效：gpt-6.3-astra · ultra · 标准/);
+      assert.equal(await model.locator('option[value=inherit]').count(), 0);
+      assert.equal(await panel.locator('button:visible').filter({ hasText: '继承' }).count(), 0);
+      assert.equal(await reset.innerText(), '恢复自动');
+      await verifyWidth(page, width);
+      await tab('workspace').click();
+      assert.ok(await reset.isDisabled());
+      assert.equal(await speed('inherit').getAttribute('aria-pressed'), 'true');
+      await page.locator('.active-run').filter({ hasText: 'codex-bridge' }).click();
+      await checkTrigger('global', 'gpt-6.3-astra · ultra · 标准');
+      await workspace.selectOption('/work/robot-sim');
+      await checkTrigger('conversation', 'gpt-6.2-sol · high · 快速');
+      await speed('inherit').click();
+      assert.match(await preview.innerText(), /^此对话下次调用生效：gpt-6.2-sol · high · 标准/);
+      assert.equal(await reset.innerText(), '恢复继承');
+      await reset.click();
+      await checkTrigger('global', 'gpt-6.3-astra · ultra · 标准');
+      assert.equal(await model.inputValue(), 'inherit');
+      assert.ok(await reset.isDisabled());
+      assert.ok(await panel.isVisible());
+      await verifyWidth(page, width);
+    }
+  });
+
   test(`context indicators and one-click demo compaction fit each width in ${theme} mode`, async t => {
     const page = await browser.newPage();
     t.after(() => page.close());
@@ -77,6 +161,63 @@ for (const theme of ['light', 'dark']) {
     }
   });
 }
+
+test('a new active run outside the workspace filter cannot redirect a settings edit', async t => {
+  const { page, panel, store, call, live, deliver } = await openMonitor(t, browser, {}, { multi: true });
+  const key = 'e:/qa project';
+  await panel.locator('.workspace-filter:visible').selectOption(key);
+  await page.waitForFunction(key => window.held.some(p => p.params.arguments.workspace_key === key), key);
+  const pending = await page.evaluate(key => window.held.find(p => p.params.arguments.workspace_key === key), key);
+  assert.equal(pending.params.arguments.selected_run_id, live.runId);
+  await panel.locator('#settings-trigger').click();
+  const other = store.createRun({ cwd: '/work/other', title: 'New run', conversationId: 'other-topic' });
+  await deliver(pending, await call(pending.params));
+  await panel.locator('.active-run').filter({ hasText: 'New run' }).waitFor();
+  assert.equal(await panel.locator('#run-title').innerText(), 'Release review');
+  await panel.locator('#settings-model').selectOption('fixture-full');
+  await panel.locator('#settings-trigger [data-scope=conversation]').waitFor();
+  const get = async run_id => (await call({ name: 'app_get_settings', arguments: { run_id } })).structuredContent;
+  const saved = await get(live.runId);
+  assert.deepEqual(saved.overrideKeys.conversations, ['conv:e:/qa project::release']);
+  assert.equal(saved.settings.model, 'fixture-full');
+  assert.equal((await get(other.runId)).settings.model, 'auto');
+});
+
+test('the live drawer ignores delayed reads and saves only to the selected conversation', async t => {
+  const { page, panel, call, live, previous } = await openMonitor(t, browser, {}, { multi: true });
+  const trigger = panel.locator('#settings-trigger');
+  const model = panel.locator('#settings-model');
+  const drawer = panel.locator('#settings-panel');
+  const row = text => panel.locator('.workspace-group .sidebar-item').filter({ hasText: text });
+  await page.evaluate(() => {
+    const original = window.fixtureTool;
+    window.fixtureTool = async params => {
+      const result = await original(params);
+      if (params.name !== 'app_get_settings' || window.replyLater) return result;
+      return new Promise(resolve => { window.replyLater = () => resolve(result); });
+    };
+  });
+  await trigger.click();
+  await page.waitForFunction(() => !!window.replyLater);
+  await row(previous.title).click();
+  await drawer.locator('[data-scope=workspace][aria-pressed=true]').waitFor();
+  await page.evaluate(() => window.replyLater());
+  await model.selectOption('fixture-mini');
+  await trigger.locator('[data-scope=workspace]').waitFor();
+  await row('Release review').click();
+  await drawer.locator('[data-scope=workspace][aria-pressed=true]:enabled').waitFor();
+  await drawer.locator('[data-scope=conversation]').click();
+  await model.selectOption('fixture-full');
+  await trigger.locator('[data-scope=conversation]').waitFor();
+  const get = async args => (await call({ name: 'app_get_settings', arguments: args })).structuredContent;
+  assert.equal((await get({ run_id: live.runId })).settings.model, 'fixture-full');
+  assert.equal((await get({ run_id: previous.runId })).settings.model, 'fixture-mini');
+  assert.equal((await get({})).settings.model, 'auto');
+  await drawer.locator('#settings-reset').click();
+  await trigger.locator('[data-scope=workspace]').waitFor();
+  assert.equal((await get({ run_id: live.runId })).settings.model, 'fixture-mini');
+  assert.ok(await drawer.isVisible());
+});
 
 test('host capabilities gate reminders and compaction respects pending RPCs and running turns', async t => {
   const { page, panel, store, live, nextPoll, call, deliver } = await openMonitor(t, browser, { updateModelContext: { text: {} } });

@@ -62,10 +62,16 @@ test('MCP server exposes Antigravity MCP App resources, entrypoints, live stream
     assert.equal(byName.get('codex_compact').inputSchema.properties.wait_timeout_ms.default, 120000);
     assert.match(byName.get('codex_compact').description, /CONTEXT_CRITICAL/);
     assert.ok(byName.get('codex_start').inputSchema.properties.reasoning_effort.enum.includes('ultra'));
-    for (const name of ['codex_start', 'app_update_settings']) {
-      assert.deepEqual(byName.get(name).inputSchema.properties.service_tier.enum,
-        ['auto', 'default', 'standard', 'priority', 'fast', 'ultrafast']);
-    }
+    const tiers = ['auto', 'default', 'standard', 'priority', 'fast', 'ultrafast'];
+    assert.deepEqual(byName.get('codex_start').inputSchema.properties.service_tier.enum, tiers);
+    const update = byName.get('app_update_settings').inputSchema;
+    assert.equal(update.additionalProperties, false);
+    assert.deepEqual(update.properties.service_tier.enum, ['inherit', ...tiers]);
+    assert.ok(update.properties.reasoning_effort.enum.includes('inherit'));
+    assert.ok(update.properties.policy_mode.enum.includes('inherit'));
+    assert.equal(update.properties.reset.type, 'boolean');
+    assert.equal(update.properties.label.type, 'string');
+    assert.equal(byName.get('app_get_state').inputSchema.properties.workspace_key.type, 'string');
     assert.ok(byName.get('codex_start').inputSchema.properties.resume_thread_id);
     assert.equal(byName.get('codex_start').inputSchema.properties.conversation_id.type, 'string');
     assert.equal(byName.get('codex_start').inputSchema.properties.conversation_title.type, 'string');
@@ -73,6 +79,13 @@ test('MCP server exposes Antigravity MCP App resources, entrypoints, live stream
     assert.deepEqual(byName.get('app_clear_finished')._meta.ui.visibility, ['app']);
     for (const name of ['app_get_settings', 'app_update_settings']) {
       assert.deepEqual(byName.get(name)._meta.ui.visibility, ['app']);
+      const schema = byName.get(name).inputSchema;
+      assert.deepEqual(schema.required ?? [], []);
+      assert.deepEqual(schema.properties.scope.enum, ['global', 'workspace', 'conversation']);
+      for (const field of ['cwd', 'workspace_key', 'conversation_id', 'thread_id', 'run_id']) {
+        assert.equal(schema.properties[field].type, 'string');
+      }
+      assert.equal(schema.properties.thread_id.minLength, 1);
     }
 
     // 4. codex_start({}) opens monitor mode without spawning
@@ -288,6 +301,209 @@ test('an ephemeral thread identifier cannot be used to compact a temporary sessi
   await assert.rejects(call(store, 'app_compact_thread', { thread_id: threadId }), { code: -32602 });
 });
 
+test('scoped settings distinguish raw, inherited and effective values and reject unbound edits', async t => {
+  const { store } = compactFixture(t);
+  const get = async args => (await call(store, 'app_get_settings', args)).structuredContent;
+  const save = async args => (await call(store, 'app_update_settings', args)).structuredContent;
+  const initial = await get({});
+  assert.equal(initial.scope, 'global');
+  assert.equal(initial.target.canTargetConversation, false);
+  assert.equal(initial.target.canTargetWorkspace, false);
+  for (const args of [{ scope: 'invalid' }, { scope: 'workspace' }, { scope: 'conversation', cwd: '/app' },
+    { scope: 'conversation', conversation_id: 'alone' }, { scope: 'conversation', thread_id: ' ' },
+    { scope: 'workspace', run_id: 'missing' }]) {
+    await assert.rejects(get(args), { code: -32602 });
+    await assert.rejects(save({ ...args, model: 'unexpected' }), { code: -32602 });
+  }
+  for (const field of ['model', 'reasoning_effort', 'service_tier', 'policy_mode']) {
+    await assert.rejects(save({ scope: 'global', [field]: 'inherit' }), { code: -32602 });
+  }
+  assert.deepEqual(await get({}), initial);
+  await assert.rejects(save({ conversation_id: 'unbound', model: 'unexpected' }), { code: -32602 });
+  await assert.rejects(save({ scope: 'workspace', cwd: '  ', model: 'unexpected' }), { code: -32602 });
+  assert.deepEqual(await get({}), initial);
+
+  const global = await save({ model: 'gpt-6.3-astra', reasoning_effort: 'ultra', service_tier: 'standard' });
+  assert.equal(global.scope, 'global');
+  assert.deepEqual(global.scopeSettings, global.settings);
+  const target = { cwd: 'E:\\Repo\\App\\', conversation_id: '  abc  ' };
+  const workspace = await save({ scope: 'workspace', ...target, label: 'App', service_tier: 'fast' });
+  assert.equal(workspace.target.workspaceKey, 'e:/repo/app');
+  assert.equal(workspace.target.conversationKey, 'conv:e:/repo/app::abc');
+  assert.ok(workspace.target.canTargetWorkspace && workspace.target.canTargetConversation);
+  assert.equal(workspace.activeScope, 'workspace');
+  assert.deepEqual(workspace.inherited.model, { value: 'gpt-6.3-astra', from: 'global' });
+  assert.equal((await get({ workspace_key: 'e:/repo/app' })).scope, 'workspace');
+  const filter = await call(store, 'app_get_state', { workspace_key: 'e:/repo/app' });
+  assert.equal(filter.structuredContent.settingsSummary.effectiveServiceTier, 'priority');
+
+  const child = await save({ ...target, model: 'gpt-6.2-sol', reasoning_effort: 'high', label: 'Topic' });
+  assert.equal(child.scope, 'conversation');
+  assert.equal(child.activeScope, 'conversation');
+  assert.deepEqual(child.scopeSettings, { model: 'gpt-6.2-sol', reasoningEffort: 'high', serviceTier: 'inherit',
+    policyMode: 'inherit', updatedAt: child.settings.updatedAt });
+  assert.deepEqual(child.fieldScopes, { model: 'conversation', reasoningEffort: 'conversation',
+    serviceTier: 'workspace', policyMode: 'global' });
+  assert.deepEqual(child.inherited.serviceTier, { value: 'priority', from: 'workspace' });
+  assert.deepEqual(child.inherited.reasoningEffort, { value: 'ultra', from: 'global' });
+  assert.deepEqual(child.scopePreview, child.effectivePreview);
+  for (const [scope, tier] of [['global', 'default'], ['workspace', 'priority']]) {
+    const inspected = await get({ ...target, scope });
+    assert.equal(inspected.scope, scope);
+    assert.deepEqual(inspected.effectivePreview, child.effectivePreview);
+    assert.equal(inspected.scopePreview.model, 'gpt-6.3-astra');
+    assert.equal(inspected.scopePreview.serviceTier, tier);
+    assert.equal(inspected.scopePreview.reasoningEffort, 'ultra');
+  }
+  const partial = await save({ ...target, scope: 'conversation', reasoning_effort: 'inherit' });
+  assert.equal(partial.settings.reasoningEffort, 'ultra');
+  assert.equal(partial.settings.model, 'gpt-6.2-sol');
+  const inherited = await save({ ...target, scope: 'conversation', reset: true });
+  assert.equal(inherited.activeScope, 'workspace');
+  assert.equal(inherited.hasConversationOverride, false);
+  assert.equal(inherited.hasWorkspaceOverride, true);
+  assert.deepEqual(inherited.overrideKeys, { workspaces: ['e:/repo/app'], conversations: [] });
+  const reset = await save({ ...target, scope: 'workspace', reset: true });
+  assert.equal(reset.activeScope, 'global');
+  assert.deepEqual(reset.overrideKeys, { workspaces: [], conversations: [] });
+  assert.deepEqual(reset.settings, { ...global.settings, updatedAt: reset.settings.updatedAt });
+});
+
+test('editing an earlier run uses its latest persistent conversation and migrates the thread binding', async t => {
+  const { store, dir } = compactFixture(t);
+  const threadId = 'thread-upgrade';
+  const finish = fields => {
+    const { runId } = store.createRun({ threadId, cwd: dir, ...fields });
+    store.finishRun(runId, { status: 'completed' });
+    return runId;
+  };
+  const runId = finish({});
+  const save = async args => (await call(store, 'app_update_settings', {
+    scope: 'conversation', run_id: runId, ...args,
+  })).structuredContent;
+  const first = await save({ model: 'gpt-6.2-sol' });
+  assert.deepEqual(first.overrideKeys.conversations, ['thread:thread-upgrade']);
+  finish({ conversationId: 'upgraded', conversationTitle: 'Release review' });
+  finish({ ephemeral: true, conversationId: 'temporary' });
+  const second = await save({ reasoning_effort: 'high' });
+  const key = 'conv:' + first.target.workspaceKey + '::upgraded';
+  assert.equal(second.target.conversationLabel, 'Release review');
+  assert.equal(second.target.conversationKey, key);
+  assert.deepEqual(second.overrideKeys.conversations, [key]);
+  assert.equal(second.scopeSettings.model, 'gpt-6.2-sol');
+  assert.equal(second.scopeSettings.reasoningEffort, 'high');
+  const state = (await call(store, 'app_get_state', { selected_run_id: runId })).structuredContent;
+  assert.equal(state.settingsSummary.targetConversationKey, key);
+  assert.equal(state.settingsSummary.effectiveEffort, 'high');
+  const legacy = finish({ resumedFromThreadId: threadId });
+  const resumed = await call(store, 'app_get_settings', { run_id: legacy });
+  assert.equal(resumed.structuredContent.target.conversationKey, key);
+  assert.equal(resumed.structuredContent.settings.model, 'gpt-6.2-sol');
+  assert.deepEqual((await save({ reset: true })).overrideKeys.conversations, []);
+});
+
+test('relative dispatch paths and immediate peer resumes resolve the same workspace and conversation', async t => {
+  const { store, dir } = compactFixture(t);
+  const peer = new RunStore({ dataDir: store.dataDir });
+  t.after(() => peer.close());
+  process.env.CODEX_CLI_PATH = createFakeCodexFixture(dir);
+  const cwd = path.relative(process.cwd(), dir);
+  await call(store, 'app_update_settings', { scope: 'workspace', cwd: dir, service_tier: 'priority' });
+  await call(store, 'app_update_settings', { cwd, conversation_id: 'topic', model: 'scoped' });
+  const dispatchAndWait = async (server, args) => {
+    const start = await call(server, 'codex_start', { ...args, prompt: 'check scopes' });
+    const { activeRunId, settingsSummary } = start.structuredContent;
+    const done = await call(server, 'codex_wait', { run_id: activeRunId, wait_timeout_ms: 5000 });
+    const { run } = done.structuredContent;
+    assert.equal(run.status, 'completed', run.stderr);
+    assert.deepEqual([run.cwd, run.model, run.serviceTier, run.conversationId], [dir, 'scoped', 'priority', 'topic']);
+    assert.equal(settingsSummary.activeScope, 'conversation');
+    return run.threadId;
+  };
+  const threadId = await dispatchAndWait(store, { cwd, conversation_id: 'topic' });
+  await dispatchAndWait(peer, { resume_thread_id: threadId });
+});
+
+test('starts, resumes and compaction apply independent policies to each workspace and conversation', async t => {
+  const { store, dir } = compactFixture(t);
+  const compactBinary = process.env.CODEX_CLI_PATH;
+  // Each prompt names a separate thread. Echo actual argv so a correct preview alone cannot pass.
+  process.env.CODEX_CLI_PATH = path.join(dir, 'scoped-codex.cjs');
+  fs.writeFileSync(process.env.CODEX_CLI_PATH, `
+    const args = process.argv.slice(2);
+    let prompt = '';
+    process.stdin.setEncoding('utf8').on('data', data => { prompt += data; }).on('end', () => {
+      console.log(JSON.stringify({ type: 'thread.started', thread_id: args[1] === 'resume' ? args.at(-2) : prompt }));
+      console.log(JSON.stringify({ type: 'item.completed', item: { id: 'args', type: 'agent_message', text: JSON.stringify(args) } }));
+    });
+  `, { flag: 'wx' });
+  const a = path.join(dir, 'one'), b = path.join(dir, 'two');
+  fs.mkdirSync(a);
+  fs.mkdirSync(b);
+  const save = async args => (await call(store, 'app_update_settings', args)).structuredContent;
+  await save({ scope: 'global', model: 'gpt-6.3-astra', reasoning_effort: 'ultra', service_tier: 'default' });
+  const ws = await save({ scope: 'workspace', cwd: a, model: 'gpt-6.2-sol', service_tier: 'priority' });
+  await save({ scope: 'workspace', cwd: b, model: 'gpt-6.1-terra', reasoning_effort: 'high', policy_mode: 'default' });
+  const alpha = await save({ scope: 'conversation', cwd: a, conversation_id: 'alpha',
+    model: 'gpt-6.2-astra', reasoning_effort: 'low', policy_mode: 'cap' });
+  const beta = await save({ scope: 'conversation', cwd: a, conversation_id: 'beta',
+    reasoning_effort: 'medium', service_tier: 'standard' });
+  const run = async (args, model, effort, tier, policy, scope) => {
+    const result = await call(store, 'codex_start', args);
+    const { activeRunId, settingsSummary } = result.structuredContent;
+    const done = (await call(store, 'codex_wait', { run_id: activeRunId, wait_timeout_ms: 5000 })).structuredContent.run;
+    assert.equal(done.status, 'completed', done.stderr);
+    const argv = JSON.parse(done.finalOutput);
+    assert.equal(argv[argv.indexOf('--model') + 1], model);
+    assert.ok(argv.includes('model_reasoning_effort="' + effort + '"'));
+    assert.ok(argv.includes('service_tier="' + tier + '"'));
+    assert.deepEqual([done.model, done.reasoningEffort, done.serviceTier], [model, effort, tier]);
+    assert.equal(settingsSummary.policyMode, policy);
+    assert.equal(settingsSummary.activeScope, scope);
+    assert.equal(done.configSource.settingsScope, scope);
+    assert.ok(result.content[0].text.includes('Policy applied (' + scope + '): Codex '));
+    return done;
+  };
+  const requested = { reasoning_effort: 'ultra', service_tier: 'ultrafast' };
+  const first = await run({ prompt: 'one-alpha', cwd: a, conversation_id: 'alpha', ...requested },
+    'gpt-6.2-astra', 'low', 'priority', 'cap', 'conversation');
+  assert.equal(first.configSource.serviceTierSource, 'plugin_cap');
+  assert.equal(first.configSource.serviceTierScope, 'workspace');
+  assert.equal(first.configSource.effortScope, 'conversation');
+  const second = await run({ prompt: 'one-beta', cwd: a, conversation_id: 'beta' },
+    'gpt-6.2-sol', 'medium', 'default', 'enforce', 'conversation');
+  assert.equal(second.configSource.modelScope, 'workspace');
+  await run({ prompt: 'one-other', cwd: a, conversation_id: 'other' },
+    'gpt-6.2-sol', 'ultra', 'priority', 'enforce', 'workspace');
+  const other = await run({ prompt: 'two-alpha', cwd: b, conversation_id: 'alpha' },
+    'gpt-6.1-terra', 'high', 'default', 'default', 'workspace');
+  assert.equal(other.configSource.modelSource, 'plugin_default');
+  const state = (await call(store, 'app_get_state', { selected_run_id: second.runId })).structuredContent;
+  const summary = state.settingsSummary;
+  assert.equal(summary.targetWorkspaceKey, ws.target.workspaceKey);
+  assert.equal(summary.targetConversationKey, beta.target.conversationKey);
+  assert.deepEqual(summary.overrideKeys, beta.overrideKeys);
+  assert.ok(summary.hasWorkspaceOverride && summary.hasConversationOverride);
+  assert.deepEqual([summary.effectiveModel, summary.effectiveEffort, summary.effectiveServiceTier],
+    ['gpt-6.2-sol', 'medium', 'default']);
+  const resumed = await run({ prompt: 'followup', resume_thread_id: first.threadId, ...requested },
+    'gpt-6.2-astra', 'low', 'priority', 'cap', 'conversation');
+  assert.equal(resumed.cwd, a);
+  assert.equal(resumed.conversationId, 'alpha');
+  const saved = await save({ scope: 'conversation', run_id: resumed.runId, model: 'gpt-6.3-astra', policy_mode: 'enforce' });
+  assert.equal(saved.target.conversationKey, alpha.target.conversationKey);
+  process.env.CODEX_CLI_PATH = compactBinary;
+  fs.writeFileSync(path.join(a, 'mock-app-server.json'), JSON.stringify({
+    model: 'gpt-6.3-astra', serviceTier: 'priority',
+  }), { flag: 'wx' });
+  const compact = await call(store, 'codex_compact', { thread_id: first.threadId });
+  const { run: compacted } = compact.structuredContent;
+  assert.equal(compacted.status, 'completed', compacted.stderr);
+  assert.equal(compacted.model, 'gpt-6.3-astra');
+  assert.equal(compacted.configSource.modelScope, 'conversation');
+  assert.equal(compacted.configSource.serviceTierScope, 'workspace');
+});
+
 test('settings preview and monitor summaries use the catalog while a historical turn retains its own speed', async t => {
   const originalHome = process.env.CODEX_HOME;
   process.env.CODEX_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'catalog-preview-'));
@@ -375,7 +591,7 @@ test('two stdio servers share policy, live snapshots and waits while only the ow
     prompt: 'HANG_FOREVER', cwd: dir, model: 'other', reasoning_effort: 'ultra', service_tier: 'ultrafast',
   });
   const { activeRunId, selectedRun, settingsSummary } = start.result.structuredContent;
-  assert.match(start.result.content[0].text, /Policy applied.*capped/);
+  assert.match(start.result.content[0].text, /Policy applied: Codex .*capped/);
   assert.match(start.result.content[0].text, /speed=priority.*speed capped/);
   assert.equal(selectedRun.configSource.serviceTierSource, 'plugin_cap');
   assert.equal(selectedRun.configSource.requestedServiceTier, 'ultrafast');

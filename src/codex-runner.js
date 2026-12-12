@@ -83,7 +83,7 @@ function alignToModel(choice, supported, levels, ceiling) {
 
 function resolveExecutionConfig({
   requestedModel, requestedEffort, requestedServiceTier, mode = 'exec', env = process.env,
-  settings = {}, localConfig = {}, availableModels = [],
+  settings = {}, fieldScopes, localConfig = {}, availableModels = [],
 } = {}) {
   const explicitModel = requestedModel?.trim();
   const explicitEffort = clampReasoningEffort(requestedEffort, null);
@@ -134,6 +134,17 @@ function resolveExecutionConfig({
     ...(requestedEffort !== undefined && { requestedEffort }),
     ...(requestedServiceTier !== undefined && { requestedServiceTier }),
   };
+  if (fieldScopes) {
+    // A child can change the policy while inheriting the values it applies.
+    if (modelSource.startsWith('plugin_')) configSource.modelScope = fieldScopes.model;
+    if (effortSource.startsWith('plugin_')) configSource.effortScope = fieldScopes.reasoningEffort;
+    if (serviceTierSource.startsWith('plugin_')) configSource.serviceTierScope = fieldScopes.serviceTier;
+    const applied = [configSource.modelScope, configSource.effortScope, configSource.serviceTierScope];
+    if (applied.some(Boolean)) {
+      applied.push(fieldScopes.policyMode);
+      configSource.settingsScope = ['conversation', 'workspace', 'global'].find(scope => applied.includes(scope));
+    }
+  }
   const catalogModel = availableModels.find(entry => entry.slug === model);
   const effort = alignToModel(reasoningEffort, catalogModel?.efforts, EFFORTS, policy === 'cap' && pluginEffort);
   const tier = alignToModel(serviceTier, catalogModel?.serviceTiers, SERVICE_TIERS, serviceTier);
@@ -147,6 +158,12 @@ function resolveExecutionConfig({
     result.configErrorCode = 'UNSUPPORTED_SERVICE_TIER';
   }
   return result;
+}
+
+function checkExecutionConfig(resolved) {
+  if (resolved.configError) {
+    throw Object.assign(new TypeError(resolved.configError), { code: resolved.configErrorCode || 'UNSUPPORTED_EFFORT' });
+  }
 }
 
 // Ignore text inside arrays, inline tables and multiline strings. The first table
@@ -320,7 +337,7 @@ function startCodexRun({
   runStore, prompt, cwd = process.cwd(), title, mode = 'exec',
   model, reasoningEffort, serviceTier, sandbox, resumeThreadId, conversationId, conversationTitle,
   ephemeral = false, skipGitRepoCheck = true, timeoutMs,
-  spawnImpl = spawn, codexBinOverride, codexHome, settings, localConfig, availableModels,
+  spawnImpl = spawn, codexBinOverride, codexHome, settings, fieldScopes, localConfig, availableModels,
 }) {
   mode = mode === 'review' ? 'review' : 'exec';
   if (resumeThreadId !== undefined && !isValidResumeThreadId(resumeThreadId)) {
@@ -329,12 +346,10 @@ function startCodexRun({
   const resumedFromThreadId = resumeThreadId?.trim() || null;
   availableModels ??= readAvailableModels(codexHome);
   const resolved = resolveExecutionConfig({
-    requestedModel: model, requestedEffort: reasoningEffort, requestedServiceTier: serviceTier, mode, settings,
+    requestedModel: model, requestedEffort: reasoningEffort, requestedServiceTier: serviceTier, mode, settings, fieldScopes,
     localConfig: localConfig ?? readLocalCodexConfig(codexHome), availableModels,
   });
-  if (resolved.configError) {
-    throw Object.assign(new TypeError(resolved.configError), { code: resolved.configErrorCode || 'UNSUPPORTED_EFFORT' });
-  }
+  checkExecutionConfig(resolved);
   ({ model, reasoningEffort, serviceTier } = resolved);
   sandbox = mode === 'review' || sandbox === 'read-only' ? 'read-only' : 'workspace-write';
   timeoutMs = Number.isFinite(timeoutMs) ? Math.max(5_000, Math.min(1_800_000, timeoutMs)) : 600_000;
@@ -456,13 +471,11 @@ function startCodexRun({
 function startCodexCompact({
   runStore, threadId, cwd = process.cwd(), title, trigger = 'manual', model, reasoningEffort, serviceTier,
   conversationId, conversationTitle, timeoutMs = 180_000, spawnImpl = spawn, codexBinOverride,
-  codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), settings, localConfig, availableModels,
+  codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), settings, fieldScopes, localConfig, availableModels,
 }) {
   if (!isValidResumeThreadId(threadId)) throw new TypeError('Invalid thread_id');
   threadId = threadId.trim();
   availableModels ??= readAvailableModels(codexHome);
-  const defaults = resolveExecutionConfig({ settings, localConfig: localConfig ?? readLocalCodexConfig(codexHome),
-    requestedModel: model, requestedEffort: reasoningEffort, requestedServiceTier: serviceTier, availableModels });
   cwd = path.resolve(cwd);
   let latest;
   const { runId } = admitThreadRun(runStore, threadId, 'compact', codexHome, () => {
@@ -470,12 +483,26 @@ function startCodexCompact({
     if (!latest && runStore.findLatestRunByThread(threadId)?.ephemeral) {
       throw new TypeError('This ephemeral Codex session has no persistent thread');
     }
-    model = latest?.model || defaults.model;
-    reasoningEffort = latest?.reasoningEffort || defaults.reasoningEffort;
-    serviceTier = selectedTier(latest?.serviceTier) || defaults.serviceTier;
+    // Treat the persisted profile as the request so a scoped lock or cap
+    // also applies when the user changes settings between turns.
+    const profile = fieldScopes && latest;
+    const resolved = resolveExecutionConfig({
+      settings, fieldScopes, localConfig: localConfig ?? readLocalCodexConfig(codexHome), availableModels,
+      requestedModel: profile?.model || model, requestedEffort: profile?.reasoningEffort || reasoningEffort,
+      requestedServiceTier: selectedTier(profile?.serviceTier) || serviceTier,
+    });
+    if (fieldScopes) {
+      checkExecutionConfig(resolved);
+      ({ model, reasoningEffort, serviceTier } = resolved);
+    } else {
+      model = latest?.model || resolved.model;
+      reasoningEffort = latest?.reasoningEffort || resolved.reasoningEffort;
+      serviceTier = selectedTier(latest?.serviceTier) || resolved.serviceTier;
+    }
     return runStore.createRun({
       mode: 'compact', sandbox: 'read-only', resumedFromThreadId: threadId, cwd,
       model, reasoningEffort, serviceTier, conversationId, conversationTitle,
+      configSource: fieldScopes && resolved.configSource,
       title: title?.trim() || (trigger === 'gemini' ? 'Gemini 触发上下文压缩' : '手动压缩上下文'),
       prompt: trigger === 'gemini' ? 'Gemini 请求执行原生 Codex 上下文压缩（/compact）'
         : '用户在 Codex Live 手动触发原生上下文压缩（/compact）',
@@ -556,7 +583,8 @@ function startCodexCompact({
           requestId = 2;
           send('initialized', {});
           send('thread/resume', { threadId, cwd, excludeTurns: true, ...(model && { model }),
-            ...(serviceTier && { serviceTier }) }, 2);
+            ...(serviceTier && { serviceTier }),
+            ...(fieldScopes && { config: { model_reasoning_effort: reasoningEffort } }) }, 2);
         } else if (requestId === 2) {
           requestId = 3;
           emit('turn_started');

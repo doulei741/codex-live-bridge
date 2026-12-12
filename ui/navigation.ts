@@ -2,6 +2,14 @@ import { groupThreads, groupWorkspaces, contextTarget } from './threads.js';
 import { formatRunConfig } from './ui-utils.js';
 import { button, element, setText, clockDuration } from './timeline';
 import type { RunSummary } from './turn';
+import { conversationScopeKey } from '../src/workspace-key.js';
+
+function overrideDot() {
+  const dot = element('span', 'override-dot');
+  dot.title = '已设置独立派发配置';
+  dot.setAttribute('aria-label', dot.title);
+  return dot;
+}
 
 export interface Thread {
   id: string; title: string; cwd: string; workspaceKey: string; workspaceName: string; turns: RunSummary[];
@@ -31,15 +39,24 @@ export class Navigation {
   private cards = new Map<string, HTMLButtonElement>();
   private clockNodes: { node: HTMLElement; start: number }[] = [];
 
-  constructor(private selectRun: (id: string) => void) {
+  private overrides = { workspaces: [] as string[], conversations: [] as string[] };
+
+  constructor(private selectRun: (id: string) => void, filterChanged: () => void) {
     this.select.addEventListener('change', () => selectRun(this.select.value));
     for (const filter of this.filters) filter.addEventListener('change', () => {
       this.workspace = filter.value;
       const current = this.selected;
       const first = this.visible[0];
-      if (first && current && this.workspace && current.workspaceKey !== this.workspace) selectRun(primary(first).runId);
-      else this.render(current);
+      if (first && this.workspace && current?.workspaceKey !== this.workspace) selectRun(primary(first).runId);
+      else filterChanged();
     });
+  }
+  get workspaceKey() { return this.workspace; }
+  setOverrides(keys: typeof this.overrides) {
+    if (JSON.stringify(keys) === JSON.stringify(this.overrides)) return;
+    this.overrides = keys;
+    this.sidebarKey = '';
+    this.render(this.selected);
   }
   get visible() { return this.workspace ? this.threads.filter(t => t.workspaceKey === this.workspace) : this.threads; }
   find(runId?: string | null) { return this.threads.find(t => t.turns.some(r => r.runId === runId)); }
@@ -58,7 +75,7 @@ export class Navigation {
     const key = JSON.stringify([current?.id, this.workspace, this.threads.map(t => {
       const r = primary(t);
       const { context } = contextTarget(t);
-      return [t.id, t.title, t.cwd, t.turns.length, r.runId, r.status, r.finishedAt, r.model, r.reasoningEffort, r.serviceTier, t.external,
+      return [t.id, t.title, t.cwd, t.turns.length, r.runId, r.threadId, r.conversationId, r.status, r.finishedAt, r.model, r.reasoningEffort, r.serviceTier, t.external,
         context?.status === 'normal' ? null : context?.usedPercent];
     })]);
     if (key !== this.sidebarKey) {
@@ -94,6 +111,7 @@ export class Navigation {
         const label = element('summary', 'workspace-name');
         label.title = group.cwd;
         label.append(element('span', '', group.name), element('span', 'group-count', String(group.threads.length)));
+        if (this.overrides.workspaces.includes(group.key)) label.append(overrideDot());
         section.append(label);
         const options = element('optgroup');
         options.label = group.name + ' (' + group.threads.length + ')';
@@ -157,6 +175,13 @@ export class Navigation {
     setContextPill(pill, contextTarget(thread).context);
     top.append(element('span', 'status-dot ' + run.status), element('span', 'sidebar-item-title', thread.title),
       pill, element('span', 'turn-count', thread.turns.length + ' 轮'));
+    const threadId = run.threadId || run.resumedFromThreadId;
+    const conversationId = run.conversationId || thread.turns.findLast(r => r.conversationId && !r.ephemeral)?.conversationId;
+    const key = conversationScopeKey({ workspaceKey: thread.workspaceKey, conversationId, threadId });
+    const alias = conversationScopeKey({ threadId });
+    if ((key && this.overrides.conversations.includes(key)) || (alias && this.overrides.conversations.includes(alias))) {
+      top.insertBefore(overrideDot(), pill);
+    }
     const meta = element('span', 'sidebar-item-sub');
     if (pinned) meta.append(element('span', 'sidebar-workspace', thread.workspaceName));
     else meta.append(element('span', 'sidebar-config', config));

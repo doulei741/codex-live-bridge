@@ -28,7 +28,7 @@
               <h1 id="run-title" class="run-title">等待 Gemini 派发任务</h1>
             </div>
             <div class="topbar-actions">
-              <button id="settings-trigger" class="settings-trigger" type="button" aria-expanded="false" aria-controls="settings-panel" title="设置模型、思考强度和速度"><span class="trigger-model">派发设置</span><span class="trigger-options"></span></button>
+              <button id="settings-trigger" class="settings-trigger" type="button" aria-expanded="false" aria-controls="settings-panel" title="设置模型、思考强度和速度"><span class="trigger-scope" data-scope="global">全局</span><span class="trigger-model">派发设置</span><span class="trigger-options"></span></button>
               <span id="run-timer" class="timer" aria-label="Elapsed time">00:00</span>
               <button id="btn-kill" class="danger-btn hidden" type="button" title="中止当前 Codex 进程">
                 中止
@@ -50,6 +50,15 @@
         </header>
 
         <section id="settings-panel" class="settings-panel" aria-label="派发设置" hidden>
+          <div class="settings-line" role="group" aria-labelledby="scope-label">
+            <span id="scope-label">作用范围</span>
+            <div id="settings-scopes" class="segments">
+              <button type="button" class="segment" data-scope="conversation">当前对话</button>
+              <button type="button" class="segment" data-scope="workspace">当前工作区</button>
+              <button type="button" class="segment" data-scope="global">全局默认</button>
+            </div>
+          </div>
+          <p id="settings-scope-hint"></p>
           <div class="settings-line">
             <label for="settings-model">模型</label>
             <select id="settings-model" class="run-select"></select>

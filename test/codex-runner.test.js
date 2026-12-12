@@ -5,7 +5,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { readLocalCodexConfig, startCodexRun, startCodexCompact, killRun, resolveCodexBinary, terminateChild } = require('../src/codex-runner');
+const { readLocalCodexConfig, startCodexRun, startCodexCompact, killRun, resolveCodexBinary, terminateChild,
+  resolveExecutionConfig } = require('../src/codex-runner');
 const { RunStore } = require('../src/run-store');
 const { createFakeCodexFixture } = require('./helpers/stdio.cjs');
 
@@ -30,6 +31,54 @@ function compactFixture(t, options = {}, threadId = 'thr-compact-test') {
   });
   return { cwd, codexHome, runStore, threadId, codexBinOverride: path.join(__dirname, 'helpers', 'compact-app-server.cjs') };
 }
+
+test('policy provenance includes only applied plugin fields and preserves requests and capability limits', () => {
+  const settings = { model: 'plugin', reasoningEffort: 'ultra', serviceTier: 'ultrafast', policyMode: 'default' };
+  const fieldScopes = { model: 'workspace', reasoningEffort: 'conversation', serviceTier: 'global', policyMode: 'global' };
+  const availableModels = [{ slug: 'plugin', efforts: ['high'], serviceTiers: ['default'] }];
+  const inputs = { settings, fieldScopes, availableModels, env: {} };
+  const requested = { requestedModel: 'custom', requestedEffort: 'low', requestedServiceTier: 'priority' };
+  assert.deepEqual(resolveExecutionConfig({ ...inputs, ...requested }).configSource, {
+    modelSource: 'explicit', effortSource: 'explicit', serviceTierSource: 'explicit', ...requested,
+  });
+  assert.deepEqual(resolveExecutionConfig({ ...inputs, requestedEffort: 'high' }).configSource, {
+    modelSource: 'plugin_default', effortSource: 'explicit', serviceTierSource: 'plugin_default',
+    modelScope: 'workspace', serviceTierScope: 'global', settingsScope: 'workspace',
+    requestedEffort: 'high', serviceTierClampedFrom: 'ultrafast',
+  });
+  assert.deepEqual(resolveExecutionConfig({ ...inputs, ...requested, settings: { ...settings, policyMode: 'enforce' } }).configSource, {
+    modelSource: 'plugin_enforce', effortSource: 'plugin_enforce', serviceTierSource: 'plugin_enforce',
+    modelScope: 'workspace', effortScope: 'conversation', serviceTierScope: 'global', settingsScope: 'conversation',
+    ...requested, capabilityClampedFrom: 'ultra', serviceTierClampedFrom: 'ultrafast',
+  });
+});
+
+test('native compaction applies the scoped policy to the persistent profile before thread/resume', async t => {
+  const opts = compactFixture(t, { model: 'replacement', serviceTier: 'default' });
+  const { runStore, threadId } = opts;
+  const previous = runStore.createRun({ threadId, model: 'old', reasoningEffort: 'ultra', serviceTier: 'priority', cwd: opts.cwd });
+  runStore.finishRun(previous.runId, { status: 'completed' });
+  let writes;
+  const started = startCodexCompact({
+    ...opts,
+    settings: { model: 'replacement', reasoningEffort: 'high', serviceTier: 'default', policyMode: 'cap' },
+    fieldScopes: { model: 'global', reasoningEffort: 'workspace', serviceTier: 'global', policyMode: 'conversation' },
+    spawnImpl(...args) {
+      const child = require('node:child_process').spawn(...args);
+      writes = t.mock.method(child.stdin, 'write');
+      return child;
+    },
+  });
+  const { run } = await runStore.waitForRun(started.runId);
+  assert.equal(run.status, 'completed', run.stderr || run.error);
+  const resume = writes.mock.calls.map(call => JSON.parse(call.arguments[0])).find(msg => msg.method === 'thread/resume');
+  assert.deepEqual(resume.params.config, { model_reasoning_effort: 'high' });
+  assert.deepEqual(run.configSource, {
+    modelSource: 'plugin_enforce', effortSource: 'plugin_cap', serviceTierSource: 'plugin_cap',
+    requestedModel: 'old', requestedEffort: 'ultra', requestedServiceTier: 'priority',
+    modelScope: 'global', effortScope: 'workspace', serviceTierScope: 'global', settingsScope: 'conversation',
+  });
+});
 
 test('native compaction inherits the target thread profile and uses stdio telemetry when its rollout is stale', async t => {
   const opts = compactFixture(t, { model: 'fixture-model', serviceTier: 'priority' });

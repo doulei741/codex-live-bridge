@@ -5,13 +5,14 @@ const path = require('node:path');
 const os = require('node:os');
 const { randomUUID } = require('node:crypto');
 const { publishSnapshot, retryFileLock, FILE_LOCK_ERRORS } = require('./atomic-json');
+const { FIELDS, DEFAULTS, resolveScopes, applyScopeUpdate } = require('./settings-scopes');
+const { normalizeWorkspacePath, conversationScopeKey } = require('./workspace-key');
 
 const EFFORTS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
 const SERVICE_TIERS = Object.freeze(['default', 'priority', 'ultrafast']);
 const SERVICE_TIER_CHOICES = Object.freeze(['auto', 'default', 'standard', 'priority', 'fast', 'ultrafast']);
 const POLICY_MODES = Object.freeze(['enforce', 'cap', 'default']);
-const DEFAULTS = Object.freeze({ model: 'auto', reasoningEffort: 'auto', serviceTier: 'auto', policyMode: 'enforce', updatedAt: null });
-const fallbackModels = ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-astra']
+const fallbackModels = ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-astra']
   .map(slug => ({ slug, displayName: slug, efforts: EFFORTS,
     ...contextMetadata({ context_window: slug.endsWith('-astra') ? 272000 : 500000 }),
     serviceTiers: slug === 'gpt-6.1-terra' ? ['default', 'priority'] : SERVICE_TIERS }));
@@ -111,11 +112,18 @@ function readAvailableModels(codexHome = process.env.CODEX_HOME || path.join(os.
   }
 }
 
-function validatePatch(patch) {
-  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw new TypeError('Invalid settings');
+function assertObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new TypeError('Invalid settings');
+}
+
+function validatePatch(patch, allowInherit = false) {
+  assertObject(patch);
   const valid = {};
   for (const [name, value] of Object.entries(patch)) {
-    if (name === 'model' && typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_./:+-]*$/.test(value.trim())) {
+    if (allowInherit && FIELDS.includes(name) && (value === null || value === 'inherit')) {
+      valid[name] = 'inherit';
+    } else if (name === 'model' && typeof value === 'string' && value.trim() !== 'inherit'
+        && /^[a-zA-Z0-9][a-zA-Z0-9_./:+-]*$/.test(value.trim())) {
       valid.model = value.trim();
     } else if (name === 'reasoningEffort' && (value === 'auto' || EFFORTS.includes(value))) {
       valid.reasoningEffort = value;
@@ -128,6 +136,65 @@ function validatePatch(patch) {
     }
   }
   return valid;
+}
+
+function validateKey(scope, key) {
+  if (typeof key !== 'string' || !key.trim() || key === '__proto__' || key.includes('\0')
+      || (scope === 'conversation' && !/^(?:thread:\S.*|conv:.+::\S.*)$/s.test(key))) {
+    throw new TypeError('Invalid ' + scope + ' key');
+  }
+}
+
+function validateMetadata(scope, metadata) {
+  assertObject(metadata);
+  const extra = scope === 'workspace' ? 'cwd' : 'workspaceKey';
+  for (const [field, value] of Object.entries(metadata)) {
+    if ((field !== 'label' && field !== extra) || typeof value !== 'string') {
+      throw new TypeError('Invalid ' + scope + ' metadata: ' + field);
+    }
+  }
+}
+
+function validateTimestamp(value) {
+  if (value !== null && (!Number.isSafeInteger(value) || value < 0)) throw new TypeError('Invalid timestamp');
+}
+
+function readOverrides(scope, entries = {}) {
+  assertObject(entries);
+  const result = {};
+  for (const [key, entry] of Object.entries(entries)) {
+    validateKey(scope, key);
+    assertObject(entry);
+    const { updatedAt = null, ...metadata } = entry;
+    validateTimestamp(updatedAt);
+    const patch = {};
+    for (const field of FIELDS) {
+      if (Object.hasOwn(metadata, field)) {
+        patch[field] = metadata[field];
+        delete metadata[field];
+      }
+    }
+    validateMetadata(scope, metadata);
+    if (Object.keys(patch).length) result[key] = { ...validatePatch(patch), ...metadata, updatedAt };
+  }
+  return result;
+}
+
+function parseSettings(saved = {}) {
+  assertObject(saved);
+  const { updatedAt = null, workspaces, conversations, ...fields } = saved;
+  validateTimestamp(updatedAt);
+  return {
+    global: { ...DEFAULTS, ...validatePatch(fields), updatedAt }, updatedAt,
+    workspaces: readOverrides('workspace', workspaces),
+    conversations: readOverrides('conversation', conversations),
+  };
+}
+
+function serializeSettings({ global, workspaces, conversations }) {
+  // An installation using only global defaults retains the original flat format.
+  return JSON.stringify(Object.keys(workspaces).length || Object.keys(conversations).length
+    ? { ...global, workspaces, conversations } : global);
 }
 
 // Publishing a populated directory makes acquisition exclusive on both POSIX and Windows.
@@ -162,6 +229,12 @@ function withWriteLock(file, write, busyMessage = 'Codex Live settings are busy.
       let owner;
       try { [owner] = fs.readdirSync(lock); } catch (error) {
         if (error.code === 'ENOENT') continue;
+        // On Windows the outgoing owner can already have marked the
+        // directory for removal while another process is inspecting it.
+        if (FILE_LOCK_ERRORS.has(error.code)) {
+          Atomics.wait(sleep, 0, 0, 8);
+          continue;
+        }
         throw error;
       }
       if (!owner) {
@@ -182,21 +255,17 @@ function withWriteLock(file, write, busyMessage = 'Codex Live settings are busy.
 class SettingsStore {
   constructor({ dataDir } = {}) {
     this.file = dataDir && path.join(dataDir, 'settings.json');
-    this.settings = DEFAULTS;
+    this.settings = parseSettings();
   }
 
-  read() {
-    if (!this.file) return { ...this.settings };
+  snapshot() {
+    if (!this.file) return this.settings;
     try {
       const stamp = retryFileLock(() => fileStamp(this.file));
-      if (!stamp) this.settings = DEFAULTS;
+      if (!stamp) this.settings = parseSettings();
       else if (stamp !== this.stamp) {
         const contents = retryFileLock(() => fs.readFileSync(this.file, 'utf8'));
-        const saved = JSON.parse(contents);
-        if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new TypeError('Expected an object');
-        const { updatedAt = null, ...fields } = saved;
-        if (updatedAt !== null && (!Number.isSafeInteger(updatedAt) || updatedAt < 0)) throw new TypeError('Invalid timestamp');
-        this.settings = { ...DEFAULTS, ...validatePatch(fields), updatedAt };
+        this.settings = parseSettings(JSON.parse(contents));
       }
       this.stamp = stamp;
     } catch (cause) {
@@ -204,16 +273,40 @@ class SettingsStore {
       error.code = 'SETTINGS_UNREADABLE';
       throw error;
     }
-    return { ...this.settings };
+    return this.settings;
+  }
+
+  read() {
+    return { ...this.snapshot().global };
+  }
+
+  readAll() {
+    return structuredClone(this.snapshot());
+  }
+
+  resolveForTarget(target) {
+    return resolveScopes(this.readAll(), target);
   }
 
   update(fields) {
-    const patch = validatePatch(fields);
-    if (!Object.keys(patch).length) return this.read();
-    const merge = () => {
-      const previous = this.read();
-      return { ...previous, ...patch, updatedAt: Math.max(Date.now(), (previous.updatedAt ?? 0) + 1) };
-    };
+    assertObject(fields);
+    return this.updateScope({ patch: fields });
+  }
+
+  updateScope({ scope = 'global', key, patch = {}, reset = false, metadata = {}, aliasThreadKey }) {
+    if (!['global', 'workspace', 'conversation'].includes(scope)) throw new TypeError('Invalid settings scope');
+    if (typeof reset !== 'boolean') throw new TypeError('Invalid settings reset');
+    if (scope !== 'global') {
+      validateKey(scope, key);
+      validateMetadata(scope, metadata);
+      if (aliasThreadKey != null && (scope !== 'conversation' || typeof aliasThreadKey !== 'string'
+          || !aliasThreadKey.startsWith('thread:') || !aliasThreadKey.slice(7).trim())) {
+        throw new TypeError('Invalid thread alias');
+      }
+    }
+    const fields = validatePatch(patch, scope !== 'global');
+    if (!reset && scope === 'global' && !Object.keys(fields).length) return this.read();
+    const merge = () => applyScopeUpdate(this.snapshot(), { scope, key, patch: fields, reset, metadata, aliasThreadKey });
     if (!this.file) {
       this.settings = merge();
       return this.read();
@@ -224,7 +317,7 @@ class SettingsStore {
       const pending = this.file + '.' + randomUUID() + '.tmp';
       const fd = fs.openSync(pending, 'wx', 0o600);
       try {
-        try { fs.writeFileSync(fd, JSON.stringify(next)); } finally { fs.closeSync(fd); }
+        try { fs.writeFileSync(fd, serializeSettings(next)); } finally { fs.closeSync(fd); }
         publishSnapshot(pending, this.file);
       } catch (error) {
         fs.unlinkSync(pending);
@@ -232,12 +325,12 @@ class SettingsStore {
       }
       this.settings = next;
       this.stamp = fileStamp(this.file);
-      return { ...next };
+      return { ...next.global };
     });
   }
 }
 
 module.exports = {
   SettingsStore, readAvailableModels, EFFORTS, POLICY_MODES, SERVICE_TIERS, SERVICE_TIER_CHOICES, normalizeServiceTier,
-  withWriteLock, fileStamp, resolveModelContextWindow,
+  withWriteLock, fileStamp, resolveModelContextWindow, normalizeWorkspacePath, conversationScopeKey,
 };

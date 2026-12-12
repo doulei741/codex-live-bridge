@@ -8,6 +8,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const { SettingsStore, readAvailableModels, resolveModelContextWindow } = require('../src/settings-store');
+const { normalizeWorkspacePath, conversationScopeKey } = require('../src/workspace-key');
 const { resolveExecutionConfig, startCodexRun } = require('../src/codex-runner');
 
 function fixture(t) {
@@ -20,8 +21,9 @@ test('catalog normalizes context limits and resolves cache and offline windows',
   const dir = fixture(t);
   const offline = readAvailableModels(dir);
   assert.deepEqual(offline.map(m => [m.contextWindow, m.effectiveContextWindowPercent, m.effectiveContextWindow]), [
-    [272000, 95, 258400], [500000, 95, 475000], [500000, 95, 475000], [272000, 95, 258400],
+    [272000, 95, 258400], [272000, 95, 258400], [500000, 95, 475000], [500000, 95, 475000], [272000, 95, 258400],
   ]);
+  assert.deepEqual(offline[0].efforts, ['low', 'medium', 'high', 'xhigh', 'max', 'ultra']);
   fs.writeFileSync(path.join(dir, 'models_cache.json'), JSON.stringify({ models: [
     { slug: 'large', context_window: 272000, effective_context_window_percent: 95, auto_compact_token_limit: 200000 },
     { slug: 'decimal', context_window: 321, effective_context_window_percent: 90.5,
@@ -63,7 +65,7 @@ test('catalog reads the Codex cache in either shape, normalizes supported levels
     { slug: 'legacy', displayName: 'legacy', efforts: [], serviceTiers: ['default', 'priority'] },
     { slug: 'unknown-efforts', displayName: 'unknown-efforts', efforts: [], serviceTiers: ['default'] },
   ];
-  const fallback = ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-astra'];
+  const fallback = ['gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-astra'];
   assert.deepEqual(readAvailableModels(dir).map(model => model.slug), fallback);
   for (const model of readAvailableModels(dir)) {
     assert.deepEqual(model.serviceTiers, model.slug === 'gpt-6.1-terra'
@@ -130,11 +132,139 @@ test('older settings default to auto and aliases persist as canonical tiers on t
   }
 });
 
-test('independent bridge processes merge simultaneous partial updates and all readers observe the committed settings', async t => {
-  const dir = fixture(t);
-  const store = new SettingsStore({ dataDir: dir });
-  const initial = store.update({ reasoningEffort: 'low' });
-  const patches = [{ model: 'shared' }, { policyMode: 'cap' }, { reasoningEffort: 'xhigh' }, { serviceTier: 'ultrafast' }];
+test('scope keys normalize drive and UNC paths without folding POSIX paths or identifiers', () => {
+  assert.deepEqual(normalizeWorkspacePath('E:\\Repo\\.\\Test\\..\\App\\'), {
+    key: 'e:/repo/app', name: 'App', normalized: 'E:/Repo/App',
+  });
+  assert.equal(normalizeWorkspacePath('E:\\..\\').key, 'e:/');
+  assert.equal(normalizeWorkspacePath('\\\\Server\\Share\\..\\').key, '//server/share/');
+  assert.equal(normalizeWorkspacePath('//Server/Share/./Repo/').key, '//server/share/repo');
+  assert.equal(normalizeWorkspacePath('/Repo/./App/sub/../').key, '/Repo/App');
+  assert.equal(conversationScopeKey({ cwd: 'E:\\Repo\\App\\', conversationId: ' Chat ', threadId: 'A' }), 'conv:e:/repo/app::Chat');
+  assert.equal(conversationScopeKey({ workspaceKey: '/Repo', conversationId: ' ', threadId: ' A ' }), 'thread:A');
+  assert.equal(conversationScopeKey({ conversationId: 'Chat', threadId: ' A ' }), 'thread:A');
+  assert.equal(conversationScopeKey({ conversationId: 'Chat', threadId: ' ' }), null);
+});
+
+test('flat settings remain global and each scoped field inherits independently across readers', t => {
+  const dataDir = fixture(t);
+  const global = { model: 'locked', reasoningEffort: 'ultra', serviceTier: 'default', policyMode: 'enforce', updatedAt: Date.now() + 60000 };
+  fs.writeFileSync(path.join(dataDir, 'settings.json'), JSON.stringify(global));
+  const store = new SettingsStore({ dataDir });
+  const peer = new SettingsStore({ dataDir });
+  assert.deepEqual(peer.readAll(), { global, workspaces: {}, conversations: {}, updatedAt: global.updatedAt });
+  const cwd = 'E:\\Repo\\App\\';
+  const workspace = { scope: 'workspace', key: 'e:/repo/app' };
+  const conversation = { scope: 'conversation', key: 'conv:e:/repo/app::Chat' };
+  const target = { cwd, conversationId: 'Chat' };
+  store.updateScope({ ...workspace, metadata: { cwd, label: 'App' }, patch: { serviceTier: 'fast', reasoningEffort: 'medium' } });
+  assert.ok(peer.read().updatedAt > global.updatedAt);
+  const first = peer.read().updatedAt;
+  store.updateScope({ ...conversation, metadata: { label: 'Example', workspaceKey: workspace.key },
+    patch: { model: 'auto', reasoningEffort: 'high' } });
+  const resolved = peer.resolveForTarget(target);
+  assert.ok(resolved.all.updatedAt > first);
+  assert.deepEqual(peer.read(), { ...global, updatedAt: resolved.all.updatedAt });
+  assert.equal(resolved.activeScope, 'conversation');
+  assert.equal(resolved.workspaceOverride.label, 'App');
+  assert.equal(resolved.conversationOverride.label, 'Example');
+  assert.deepEqual(resolved.effectiveSettings, { model: 'auto', reasoningEffort: 'high', serviceTier: 'priority',
+    policyMode: 'enforce', updatedAt: resolved.all.updatedAt });
+  assert.deepEqual(resolved.fieldScopes, { model: 'conversation', reasoningEffort: 'conversation',
+    serviceTier: 'workspace', policyMode: 'global' });
+  assert.deepEqual(resolved.parentFor('conversation'), { model: { value: 'locked', from: 'global' },
+    reasoningEffort: { value: 'medium', from: 'workspace' }, serviceTier: { value: 'priority', from: 'workspace' },
+    policyMode: { value: 'enforce', from: 'global' } });
+  assert.deepEqual(resolved.parentFor('workspace').reasoningEffort, { value: 'ultra', from: 'global' });
+  assert.equal(resolved.parentFor('global'), null);
+  assert.equal(peer.resolveForTarget({ cwd: 'e:/repo/app', conversationId: 'Other' }).activeScope, 'workspace');
+  assert.equal(peer.resolveForTarget({ cwd: 'e:/other', conversationId: 'Chat' }).activeScope, 'global');
+
+  peer.updateScope({ ...conversation, patch: { reasoningEffort: 'inherit' } });
+  const partial = store.resolveForTarget(target);
+  assert.equal(partial.effectiveSettings.reasoningEffort, 'medium');
+  assert.equal(partial.fieldScopes.reasoningEffort, 'workspace');
+  assert.equal(partial.conversationOverride.model, 'auto');
+  assert.equal(partial.conversationOverride.label, 'Example');
+  peer.updateScope({ ...conversation, patch: { model: null } });
+  assert.deepEqual(store.readAll().conversations, {});
+  assert.equal(store.resolveForTarget(target).effectiveSettings.model, 'locked');
+  peer.updateScope({ ...workspace, reset: true });
+  assert.deepEqual(store.readAll().workspaces, {});
+  assert.equal(store.resolveForTarget(target).activeScope, 'global');
+  assert.ok(store.read().updatedAt > partial.all.updatedAt);
+});
+
+test('canonical conversation overrides take priority and migrate or reset a fallback thread alias', t => {
+  const store = new SettingsStore({ dataDir: fixture(t) });
+  const target = { workspaceKey: '/repo', conversationId: 'chat', threadId: 't' };
+  const scope = 'conversation';
+  const aliasThreadKey = 'thread:t';
+  const key = 'conv:/repo::chat';
+  assert.equal(store.resolveForTarget(target).conversationKey, key);
+  store.updateScope({ scope, key: aliasThreadKey, patch: { model: 'thread-model' } });
+  assert.equal(store.resolveForTarget(target).conversationKey, aliasThreadKey);
+  store.updateScope({ scope, key, aliasThreadKey, patch: { policyMode: 'cap' } });
+  assert.deepEqual(Object.keys(store.readAll().conversations), [key]);
+  assert.equal(store.resolveForTarget(target).effectiveSettings.model, 'thread-model');
+  store.updateScope({ scope, key: aliasThreadKey, patch: { model: 'stale' } });
+  assert.equal(store.resolveForTarget(target).conversationKey, key);
+  assert.equal(store.resolveForTarget(target).effectiveSettings.model, 'thread-model');
+  store.updateScope({ scope, key, aliasThreadKey, reset: true });
+  assert.deepEqual(store.readAll().conversations, {});
+});
+
+test('invalid scope patches, metadata and nested settings cannot replace valid data', t => {
+  const dataDir = fixture(t);
+  const store = new SettingsStore({ dataDir });
+  const saved = store.update({ model: 'valid' });
+  for (const update of [
+    { scope: 'other' }, { scope: 'workspace', key: '  ' }, { scope: 'conversation', key: 'thread:' },
+    { patch: { model: 'inherit' } }, { patch: { reasoningEffort: null } },
+    { scope: 'workspace', key: '/a', patch: { other: null } },
+    { scope: 'workspace', key: '/a', patch: { model: 'a', serviceTier: 'invalid' } },
+    { scope: 'conversation', key: 'thread:a', metadata: { model: 'bad' } },
+  ]) assert.throws(() => store.updateScope({ patch: { model: 'replacement' }, ...update }), TypeError);
+  assert.deepEqual(store.read(), saved);
+  for (const invalid of [
+    { workspaces: [] }, { conversations: null }, { workspaces: { '/a': { model: 'inherit' } } },
+    { workspaces: { '/a': { serviceTier: 'fast', updatedAt: -1 } } },
+    { conversations: { 'thread:a': { label: 7 } } },
+    { conversations: { 'thread:a': { model: 'a' }, 'thread:b': { reasoningEffort: 'invalid' } } },
+  ]) {
+    const dir = fixture(t);
+    const file = path.join(dir, 'settings.json');
+    fs.writeFileSync(file, JSON.stringify(invalid));
+    assert.throws(() => new SettingsStore({ dataDir: dir }).update({ policyMode: 'cap' }), { code: 'SETTINGS_UNREADABLE' });
+    assert.equal(fs.readFileSync(file, 'utf8'), JSON.stringify(invalid));
+  }
+});
+
+test('both override maps retain the 200 most recently updated entries independently', t => {
+  const dataDir = fixture(t);
+  const entries = prefix => Object.fromEntries(Array.from({ length: 200 }, (_, i) => [
+    prefix + i, { model: 'm', updatedAt: i + 1 },
+  ]));
+  fs.writeFileSync(path.join(dataDir, 'settings.json'), JSON.stringify({
+    workspaces: entries('/'), conversations: entries('thread:'), updatedAt: 200,
+  }));
+  const store = new SettingsStore({ dataDir });
+  const patch = { reasoningEffort: 'low' };
+  store.updateScope({ scope: 'workspace', key: '/0', patch });
+  store.updateScope({ scope: 'workspace', key: '/200', patch });
+  store.updateScope({ scope: 'conversation', key: 'thread:200', patch });
+  store.update({ model: 'global' });
+  const { workspaces, conversations } = new SettingsStore({ dataDir }).readAll();
+  assert.equal(Object.keys(workspaces).length, 200);
+  assert.equal(Object.keys(conversations).length, 200);
+  assert.equal(workspaces['/1'], undefined);
+  assert.equal(workspaces['/0'].reasoningEffort, 'low');
+  assert.equal(workspaces['/200'].reasoningEffort, 'low');
+  assert.equal(conversations['thread:0'], undefined);
+  assert.equal(conversations['thread:200'].reasoningEffort, 'low');
+});
+
+async function simultaneousUpdates(t, dir, updates) {
   const source = `
     const { SettingsStore } = require(process.argv[1]);
     const fs = require('node:fs');
@@ -143,13 +273,13 @@ test('independent bridge processes merge simultaneous partial updates and all re
       if (to.endsWith('settings.json')) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
       nativeRename(from, to);
     };
-    process.once('message', patch => {
-      new SettingsStore({ dataDir: process.argv[2] }).update(patch);
+    process.once('message', update => {
+      new SettingsStore({ dataDir: process.argv[2] }).updateScope(update);
       process.disconnect();
     });
     process.send('ready');
   `;
-  const workers = patches.map(() => spawn(process.execPath, [
+  const workers = updates.map(() => spawn(process.execPath, [
     '-e', source, require.resolve('../src/settings-store'), dir,
   ], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'], windowsHide: true }));
   t.after(() => workers.forEach(child => { if (child.exitCode == null) child.kill(); }));
@@ -158,12 +288,38 @@ test('independent bridge processes merge simultaneous partial updates and all re
     once(child, 'message'),
     ended[i].then(() => { throw new Error('Child exited before ready'); }),
   ])));
-  workers.forEach((child, i) => child.send(patches[i]));
+  workers.forEach((child, i) => child.send(updates[i]));
   for (const [code] of await Promise.all(ended)) assert.equal(code, 0);
+}
+
+test('independent bridge processes merge simultaneous partial updates and all readers observe the committed settings', async t => {
+  const dir = fixture(t);
+  const store = new SettingsStore({ dataDir: dir });
+  const initial = store.update({ reasoningEffort: 'low' });
+  const patches = [{ model: 'shared' }, { policyMode: 'cap' }, { reasoningEffort: 'xhigh' }, { serviceTier: 'ultrafast' }];
+  await simultaneousUpdates(t, dir, patches.map(patch => ({ patch })));
   const result = store.read();
   assert.ok(result.updatedAt > initial.updatedAt);
   assert.deepEqual(result, { model: 'shared', policyMode: 'cap', reasoningEffort: 'xhigh', serviceTier: 'ultrafast', updatedAt: result.updatedAt });
   assert.deepEqual(fs.readdirSync(dir), ['settings.json']);
+});
+
+test('independent bridge processes preserve updates within and across all scopes', async t => {
+  const dataDir = fixture(t);
+  const store = new SettingsStore({ dataDir });
+  const initial = store.update({ model: 'baseline' });
+  await simultaneousUpdates(t, dataDir, [
+    { patch: { policyMode: 'cap' } },
+    { scope: 'workspace', key: '/repo', patch: { serviceTier: 'priority' } },
+    { scope: 'conversation', key: 'conv:/repo::chat', patch: { model: 'chat-model' } },
+    { scope: 'conversation', key: 'conv:/repo::chat', patch: { reasoningEffort: 'low' } },
+  ]);
+  const { effectiveSettings } = store.resolveForTarget({ cwd: '/repo', conversationId: 'chat' });
+  assert.ok(effectiveSettings.updatedAt > initial.updatedAt);
+  assert.deepEqual(effectiveSettings, { model: 'chat-model', reasoningEffort: 'low',
+    serviceTier: 'priority', policyMode: 'cap', updatedAt: store.read().updatedAt });
+  assert.equal(store.read().model, 'baseline');
+  assert.deepEqual(fs.readdirSync(dataDir), ['settings.json']);
 });
 
 test('failed publication preserves the previous settings, releases the lock and allows a retry', t => {
@@ -185,18 +341,28 @@ test('failed publication preserves the previous settings, releases the lock and 
   assert.equal(updated.policyMode, 'cap');
 });
 
-test('a crashed settings writer leaves a recoverable lock', t => {
+test('a crashed settings writer leaves a recoverable lock even after a transient sharing violation', t => {
   const dir = fixture(t);
   const lock = path.join(dir, 'settings.json.lock');
   const owner = 12345;
   fs.mkdirSync(lock);
   fs.writeFileSync(path.join(lock, owner + '-00000000-0000-4000-a000-000000000000'), '');
+  const read = fs.readdirSync;
+  let blocked = true;
+  t.mock.method(fs, 'readdirSync', (file, ...args) => {
+    if (file === lock && blocked) {
+      blocked = false;
+      throw Object.assign(new Error('busy'), { code: 'EPERM' });
+    }
+    return read(file, ...args);
+  });
   t.mock.method(process, 'kill', (pid, signal) => {
     assert.equal(pid, owner);
     assert.equal(signal, 0);
     throw Object.assign(new Error('dead'), { code: 'ESRCH' });
   });
   assert.equal(new SettingsStore({ dataDir: dir }).update({ reasoningEffort: 'high' }).reasoningEffort, 'high');
+  assert.equal(blocked, false);
   assert.deepEqual(fs.readdirSync(dir), ['settings.json']);
 });
 

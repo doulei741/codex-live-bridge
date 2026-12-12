@@ -7,6 +7,8 @@ const readline = require('node:readline');
 const { watch } = require('node:fs');
 const { ExternalSessionWatcher, readThreadRolloutContext } = require('./external-session-watcher');
 const { SettingsStore, readAvailableModels, EFFORTS, POLICY_MODES, SERVICE_TIER_CHOICES } = require('./settings-store');
+const { settingsTarget, settingsView, settingsSummary } = require('./settings-view');
+const { normalizeWorkspacePath } = require('./workspace-key');
 const { RunStore } = require('./run-store');
 const { startCodexRun, startCodexCompact, killRun, isValidResumeThreadId, readLocalCodexConfig, resolveExecutionConfig } = require('./codex-runner');
 const { truncateText } = require('./event-parser');
@@ -23,6 +25,10 @@ const boolean = { type: 'boolean' };
 const integer = { type: 'integer' };
 const runId = { ...string, minLength: 1 };
 const compactTarget = { run_id: runId, thread_id: { ...string, minLength: 1 } };
+const settingsArgs = {
+  scope: { ...string, enum: ['global', 'workspace', 'conversation'] },
+  ...compactTarget, cwd: string, workspace_key: string, conversation_id: string,
+};
 const serviceTier = { ...string, enum: SERVICE_TIER_CHOICES };
 const appOnly = { ui: { visibility: ['app'] } };
 const tools = [
@@ -89,7 +95,7 @@ const tools = [
     inputSchema: {
       type: 'object',
       properties: {
-        selected_run_id: runId, after_seq: { ...integer, minimum: 0 }, limit: { ...integer, minimum: 1 },
+        selected_run_id: runId, workspace_key: string, after_seq: { ...integer, minimum: 0 }, limit: { ...integer, minimum: 1 },
         wait_ms: { ...integer, default: 0, description: 'Wait for a change when caught up. Clamped to 0–2500 milliseconds.' },
         known_run_count: { ...integer, minimum: 0 }, known_status: string,
       },
@@ -99,16 +105,18 @@ const tools = [
   {
     name: 'app_get_settings',
     description: 'Read shared Codex Live settings, model capabilities and dispatch preview.',
-    inputSchema: { type: 'object', properties: {} }, _meta: appOnly,
+    inputSchema: { type: 'object', properties: settingsArgs }, _meta: appOnly,
   },
   {
     name: 'app_update_settings',
-    description: 'Update shared defaults and policy for future Codex dispatches.',
+    description: 'Update global, workspace or conversation settings for future Codex dispatches.',
     inputSchema: {
       type: 'object', additionalProperties: false,
       properties: {
-        model: { ...string, minLength: 1 }, reasoning_effort: { ...string, enum: ['auto', ...EFFORTS] },
-        service_tier: serviceTier, policy_mode: { ...string, enum: POLICY_MODES },
+        ...settingsArgs, label: string, reset: boolean,
+        model: { ...string, minLength: 1 }, reasoning_effort: { ...string, enum: ['inherit', 'auto', ...EFFORTS] },
+        service_tier: { ...string, enum: ['inherit', ...SERVICE_TIER_CHOICES] },
+        policy_mode: { ...string, enum: ['inherit', ...POLICY_MODES] },
       },
     },
     _meta: appOnly,
@@ -162,11 +170,13 @@ function validateArguments(tool, args) {
   }
 }
 
-function getState(store, { selected_run_id, after_seq = 0, limit } = {}) {
+function getState(store, { selected_run_id, workspace_key, after_seq = 0, limit } = {}) {
   const runs = store.listRuns();
   let selectedRun = store.getRun(selected_run_id);
   if (!selectedRun) {
-    const preferred = runs.find(run => run.status === 'running') || runs[0];
+    const key = normalizeWorkspacePath(workspace_key).key;
+    const visible = key ? runs.filter(run => normalizeWorkspacePath(run.cwd).key === key) : runs;
+    const preferred = visible.find(run => run.status === 'running') || visible[0];
     selectedRun = preferred ? store.getRun(preferred.runId) : null;
     if (selected_run_id || !selectedRun) after_seq = 0;
   }
@@ -237,19 +247,59 @@ function sharedSettings(store) {
   return settingsStores.get(store);
 }
 
-function settingsPayload(store) {
-  const settings = sharedSettings(store).read();
-  const localConfig = readLocalCodexConfig(undefined, configCache);
-  const availableModels = readAvailableModels();
-  const { model, reasoningEffort, serviceTier, configError } = resolveExecutionConfig({ settings, localConfig, availableModels });
-  const effectivePreview = { model, reasoningEffort, serviceTier, policyMode: settings.policyMode };
-  if (configError) effectivePreview.error = configError;
-  return { settings, localConfig, availableModels, effectivePreview };
+// Resolve relative folders just as the runner does. Absolute paths from
+// another OS must retain their native drive, UNC or POSIX identity.
+function targetCwd(cwd) {
+  if (!cwd?.trim()) return '';
+  return path.posix.isAbsolute(cwd) || path.win32.isAbsolute(cwd) ? cwd : path.resolve(cwd);
 }
 
-function settingsSummary({ settings, effectivePreview }) {
-  return { ...settings, effectiveModel: effectivePreview.model, effectiveEffort: effectivePreview.reasoningEffort,
-    effectiveServiceTier: effectivePreview.serviceTier };
+function threadIdentity(store, threadId, latest) {
+  if (!latest || latest.conversationId) return latest;
+  // A pre-upgrade resume could omit the host ID even when a previous
+  // persistent turn in this workspace supplied it.
+  const key = normalizeWorkspacePath(latest.cwd).key;
+  const previous = store.listRuns().find(run => !run.ephemeral && run.threadId === threadId
+    && run.conversationId && normalizeWorkspacePath(run.cwd).key === key);
+  return previous ? { ...latest, conversationId: previous.conversationId,
+    conversationTitle: latest.conversationTitle || previous.conversationTitle } : latest;
+}
+
+function resolveTargetFromArgs(store, args) {
+  const run = args.run_id && store.getRun(args.run_id);
+  if (args.run_id && !run) throw new RpcError(-32602, 'Unknown run_id');
+  const threadId = args.thread_id?.trim() || run?.threadId || run?.resumedFromThreadId;
+  let latest;
+  if (threadId) {
+    latest = threadIdentity(store, threadId, store.findLatestRunByThread(threadId, { persistentOnly: true }));
+  } else if (run?.conversationId) {
+    const key = normalizeWorkspacePath(run.cwd).key;
+    latest = store.listRuns().find(other => !other.ephemeral && other.conversationId === run.conversationId
+      && normalizeWorkspacePath(other.cwd).key === key && (other.threadId || other.resumedFromThreadId));
+  }
+  const source = latest ? { ...latest, conversationTitle: latest.conversationTitle || run?.conversationTitle } : run;
+  return settingsTarget({ ...args, cwd: targetCwd(args.cwd ?? source?.cwd) }, source);
+}
+
+function editingScope(args, target) {
+  const scope = args.scope ?? (target.conversationKey ? 'conversation' : target.workspaceKey ? 'workspace' : 'global');
+  if (scope === 'conversation' && !target.conversationKey) throw new RpcError(-32602, 'A conversation or thread is required');
+  if (scope === 'workspace' && !target.workspaceKey) throw new RpcError(-32602, 'A workspace is required');
+  return scope;
+}
+
+function settingsPayload(store, args = {}, target = resolveTargetFromArgs(store, args)) {
+  const scope = editingScope(args, target);
+  const resolved = sharedSettings(store).resolveForTarget(target);
+  const localConfig = readLocalCodexConfig(undefined, configCache);
+  const availableModels = readAvailableModels();
+  function preview(settings, fieldScopes) {
+    const { model, reasoningEffort, serviceTier, configError } = resolveExecutionConfig({
+      settings, fieldScopes, localConfig, availableModels,
+    });
+    return { model, reasoningEffort, serviceTier, policyMode: settings.policyMode, ...(configError && { error: configError }) };
+  }
+  return { ...settingsView(resolved, target, scope, preview), localConfig, availableModels };
 }
 
 function runConfigText(run) {
@@ -266,7 +316,8 @@ function policyFeedback(run) {
   }
   if (source.capabilityClampedFrom) applied.push('model capability limit');
   if (source.serviceTierClampedFrom) applied.push(`model speed limit (${source.serviceTierClampedFrom} → ${run.serviceTier})`);
-  return applied.length ? `Policy applied: ${runConfigText(run)} (${applied.join(', ')}).` : '';
+  const scope = source.settingsScope && source.settingsScope !== 'global' ? ` (${source.settingsScope})` : '';
+  return applied.length ? `Policy applied${scope}: ${runConfigText(run)} (${applied.join(', ')}).` : '';
 }
 
 function startResult(action, state, activeRunId, summary, context, threadId) {
@@ -332,11 +383,20 @@ function currentThreadContext(threadId, latest) {
 }
 
 function persistentThreadRun(store, threadId) {
+  // A peer can publish a turn before our directory watcher delivers the change.
+  store.sync();
   const latest = store.findLatestRunByThread(threadId);
-  if (!latest?.ephemeral) return latest;
+  if (!latest?.ephemeral) return threadIdentity(store, threadId, latest);
   const persistent = store.findLatestRunByThread(threadId, { persistentOnly: true });
   if (!persistent) throw new RpcError(-32602, 'This ephemeral Codex session has no persistent thread');
-  return persistent;
+  return threadIdentity(store, threadId, persistent);
+}
+
+function dispatchTarget(args, threadId, latest) {
+  return settingsTarget({
+    cwd: targetCwd(args.cwd ?? latest?.cwd) || process.cwd(), thread_id: threadId || latest?.threadId,
+    conversation_id: args.conversation_id ?? latest?.conversationId,
+  }, latest);
 }
 
 function refreshRunContext(store, run) {
@@ -371,13 +431,14 @@ function compactThread(store, args, fromApp) {
   if (!threadId) throw new RpcError(-32602, 'thread_id or a run_id with a Codex threadId is required');
   if (!isValidResumeThreadId(threadId)) throw new RpcError(-32602, 'Invalid thread_id');
   const latest = persistentThreadRun(store, threadId);
-  const config = settingsPayload(store);
+  const target = dispatchTarget(args, threadId, latest);
+  const config = settingsPayload(store, {}, target);
   const run = startCodexCompact({
-    runStore: store, threadId, trigger: fromApp ? 'manual' : 'gemini', cwd: args.cwd ?? latest?.cwd,
-    conversationId: args.conversation_id ?? latest?.conversationId,
+    runStore: store, threadId, trigger: fromApp ? 'manual' : 'gemini', cwd: target.cwd,
+    conversationId: target.conversationId,
     conversationTitle: args.conversation_title ?? latest?.conversationTitle,
     model: latest?.model, reasoningEffort: latest?.reasoningEffort, serviceTier: latest?.serviceTier,
-    settings: config.settings, localConfig: config.localConfig, availableModels: config.availableModels,
+    settings: config.settings, fieldScopes: config.fieldScopes, localConfig: config.localConfig, availableModels: config.availableModels,
   });
   if (!fromApp && waitDuration(args) > 0) return waitForResult(store, run.runId, waitDuration(args), true);
   return toolResult(`Compaction started (run_id: ${run.runId}). Call codex_wait with {"run_id":"${run.runId}"} to wait for completion.`,
@@ -391,10 +452,11 @@ async function callTool(store, { name, arguments: args = {} }, client) {
   client.markClientActive?.();
   switch (name) {
     case 'codex_start': {
-      const config = settingsPayload(store);
-      const summary = settingsSummary(config);
       const threadId = args.resume_thread_id?.trim();
       const latest = threadId && persistentThreadRun(store, threadId);
+      const target = dispatchTarget(args, threadId, latest);
+      const config = settingsPayload(store, {}, target);
+      const summary = settingsSummary(config);
       const context = threadId && currentThreadContext(threadId, latest);
       const isReview = args.mode === 'review';
       const effectivePrompt = isReview ? buildReviewPrompt(args.prompt, args.focus) : (args.prompt || '').trim();
@@ -404,9 +466,9 @@ async function callTool(store, { name, arguments: args = {} }, client) {
         return startResult('monitor', state, activeRunId, summary, context, threadId);
       }
       const run = startCodexRun({
-        settings: config.settings, localConfig: config.localConfig, availableModels: config.availableModels,
-        runStore: store, prompt: effectivePrompt, cwd: args.cwd,
-        conversationId: args.conversation_id, conversationTitle: args.conversation_title,
+        settings: config.settings, fieldScopes: config.fieldScopes, localConfig: config.localConfig, availableModels: config.availableModels,
+        runStore: store, prompt: effectivePrompt, cwd: target.cwd,
+        conversationId: target.conversationId, conversationTitle: args.conversation_title ?? latest?.conversationTitle,
         title: args.title || (isReview ? (args.focus ? `Review: ${args.focus.slice(0, 60)}` : 'Codex read-only review') : undefined),
         mode: args.mode, model: args.model, sandbox: args.sandbox, ephemeral: args.ephemeral,
         reasoningEffort: args.reasoning_effort, serviceTier: args.service_tier, skipGitRepoCheck: args.skip_git_repo_check,
@@ -441,24 +503,41 @@ async function callTool(store, { name, arguments: args = {} }, client) {
     }
     case 'app_get_state': {
       const state = limitMonitorPage(await getMonitorState(store, args));
-      return toolResult('Codex Live state.', { ...state, settingsSummary: settingsSummary(settingsPayload(store)), hostSupportsAuxPane: client.hostSupportsAuxPane === true });
+      const target = args.workspace_key && !args.selected_run_id
+        ? { workspace_key: args.workspace_key } : { run_id: state.selectedRun?.runId };
+      return toolResult('Codex Live state.', { ...state, settingsSummary: settingsSummary(settingsPayload(store, target)),
+        hostSupportsAuxPane: client.hostSupportsAuxPane === true });
     }
     case 'app_get_settings':
-      return toolResult('Codex Live settings.', settingsPayload(store));
+      return toolResult('Codex Live settings.', settingsPayload(store, args));
     case 'app_update_settings': {
+      const target = resolveTargetFromArgs(store, args);
+      const scope = editingScope(args, target);
+      if (!args.scope && scope === 'global' && (args.run_id || args.cwd !== undefined
+          || args.workspace_key !== undefined || args.conversation_id !== undefined)) {
+        throw new RpcError(-32602, 'Cannot resolve settings target. Specify global scope to change defaults.');
+      }
       const patch = {};
       if (args.model !== undefined) patch.model = args.model;
       if (args.reasoning_effort !== undefined) patch.reasoningEffort = args.reasoning_effort;
       if (args.service_tier !== undefined) patch.serviceTier = args.service_tier;
       if (args.policy_mode !== undefined) patch.policyMode = args.policy_mode;
       try {
-        sharedSettings(store).update(patch);
+        const conversation = scope === 'conversation';
+        const metadata = conversation
+          ? { label: args.label ?? target.conversationLabel, workspaceKey: target.workspaceKey }
+          : { label: args.label ?? target.workspaceName, cwd: target.cwd };
+        sharedSettings(store).updateScope({
+          scope, key: conversation ? target.conversationKey : target.workspaceKey,
+          aliasThreadKey: conversation ? target.aliasThreadKey : undefined, patch, reset: args.reset,
+          metadata: scope === 'global' ? {} : metadata,
+        });
       } catch (error) {
         if (error instanceof TypeError) throw new RpcError(-32602, error.message);
         throw error;
       }
       store.notifyChange();
-      return toolResult('Codex Live settings saved.', settingsPayload(store));
+      return toolResult('Codex Live settings saved.', settingsPayload(store, args, target));
     }
     case 'app_clear_finished': {
       const clearedCount = store.clearFinishedRuns();

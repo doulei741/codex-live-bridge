@@ -71,7 +71,17 @@ Gemini sees the advisory in `codex_wait`, `codex_status` and resumed `codex_star
 
 ## Model, reasoning effort and speed · 模型、思考强度与速度
 
-The top-bar pill previews the next dispatch, for example **gpt-6.2-astra · ultra · 快速**. Open it to choose the model, reasoning effort, speed and policy. Changes apply to future dispatches across windows. Each turn header, running conversation and sidebar row shows its own recorded settings. Markdown exports include the speed for each turn. Older runs and external CLI sessions that did not report a tier show **速度未记录**.
+The top-bar pill previews the next dispatch for the selected conversation, the filtered workspace when idle, or the global defaults. Open it to edit **Global → Workspace → Conversation** settings. Model, reasoning effort, speed and policy each inherit independently. For example, set a workspace to **快速** and one conversation to **high** effort. That conversation inherits the workspace speed, and other conversations keep their own effort settings.
+
+Choose **继承** to follow future changes to a parent field. Choosing **自动** explicitly lets the ordinary dispatch rules decide that field, even if the parent locked it. **恢复继承** clears the selected conversation or workspace override. **恢复自动** restores the global automatic choices and Enforce policy. Changes apply to future dispatches across windows. Each turn keeps its original settings, including its recorded speed in Markdown exports. Older turns without a speed show **速度未记录**.
+
+点击顶栏预览，在 **全局默认 → 当前工作区 → 当前对话** 中选择作用范围。模型、思考强度、速度、策略逐项继承。例如工作区设为「快速」，某个对话只把强度设为 `high`，该对话就会沿用工作区的速度。侧栏标记提示哪些工作区和对话有独立配置。打开面板后切换对话，可直接查看新目标的配置。
+
+选择 **继承** 会跟随上级的后续调整。选择 **自动** 会让该项按调用参数和本机配置决定，即使上级锁定了这一项也生效。**恢复继承** 清除当前对话或工作区的独立配置，**恢复自动** 将全局模型、强度和速度设为自动，策略恢复为强制锁定。修改只影响之后的派发，已运行的轮次保留原有记录。
+
+The bridge uses the full workspace path and stable `conversation_id`, falling back to the Codex thread ID. Resuming with `resume_thread_id` or compacting a thread reuses its latest persistent workspace and conversation when omitted. The start and wait results identify the applied workspace or conversation policy. Existing flat `settings.json` files continue to supply the global defaults.
+
+派发时请提供工作目录和稳定的 `conversation_id`。同名工作区按完整路径区分，缺少会话标识时可按 Codex 线程 ID 保存配置。续接和压缩会补用该线程最近一次持久化的工作目录与会话标识，并应用当前策略。旧版 `settings.json` 的配置继续作为全局默认值。
 
 | Speed | MCP `service_tier` | Meaning |
 | --- | --- | --- |
@@ -86,7 +96,7 @@ The top-bar pill previews the next dispatch, for example **gpt-6.2-astra · ultr
 | 上限约束 · Cap | Pin a chosen model and cap effort and speed independently. Slower requests stay at their requested tier. |
 | 仅作默认 · Default | Explicit arguments take priority. The panel supplies omitted values. |
 
-例如，`codex_start` 可以传入 `{"prompt":"Review the patch","service_tier":"fast"}`。开始和等待结果都会给出 `speed=priority` 或策略实际选定的档位。自动速度先采用本机 `$CODEX_HOME/config.toml` 的顶层 `service_tier`，未配置时采用标准速度。可用档位来自同目录的 `models_cache.json`，缺少目录时使用内置模型列表。模型不支持的速度按钮会禁用；若调用请求超出能力，会调低到模型支持的最近档位，例如 Terra 的超快会降到快速。**恢复自动** 会重置模型、强度与速度。审查模式始终使用只读沙箱。
+例如，`codex_start` 可以传入 `{"prompt":"Review the patch","service_tier":"fast"}`。开始和等待结果都会给出 `speed=priority` 或策略实际选定的档位。自动速度先采用本机 `$CODEX_HOME/config.toml` 的顶层 `service_tier`，未配置时采用标准速度。可用档位来自同目录的 `models_cache.json`，缺少目录时使用内置模型列表。模型不支持的速度按钮会禁用。若调用请求超出能力，会调低到模型支持的最近档位，例如 Terra 的超快会降到快速。审查模式始终使用只读沙箱。
 
 ## Development · 开发与验证
 
@@ -103,6 +113,8 @@ The test launcher creates a fresh working directory, home, Codex configuration, 
 
 For a focused run, `node scripts/test.mjs --keep-sandbox "--test-name-pattern=policies resolve speed"` runs matching tests and keeps the suite directory for inspection. Individual tests that clean up their own fixtures still do so.
 
-Open `dist/ui.html` in a browser and append `?demo=1&theme=light` or `?demo=1&theme=dark` to its address. The standalone preview includes three workspaces, two active conversations, and a working settings drawer. The benchmark reports uncompressed bundle bytes, retained V8 heap for 10,000 events and end-to-end JSONL → MCP stdio latency.
+Open `dist/ui.html` in a browser and append `?demo=1&theme=light` or `?demo=1&theme=dark` to its address. Compare the **roadshow-ppt** workspace speed and **检查轨迹回放** conversation model and effort with the global defaults. Demo changes stay in memory. 在演示页面切换对话，观察顶栏和面板的预览，再试用「恢复继承」。刷新页面即可恢复示例配置。
+
+The benchmark reports uncompressed bundle bytes, retained V8 heap for 10,000 events and end-to-end JSONL → MCP stdio latency.
 
 The installed server is pure CommonJS and uses Node built-ins. Development dependencies build and test the single-file MCP App. See the runtime contracts and upstream implementation notes in [SPEC.md](SPEC.md). Project code is [MIT licensed](LICENSE). Licenses for the bundled SDK and its dependencies are included in [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt).
