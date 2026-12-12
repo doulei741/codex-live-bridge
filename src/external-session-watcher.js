@@ -144,6 +144,7 @@ function completeItem(state, item, ts) {
 // and in MCP refreshes. Only last_token_usage describes the current context.
 function observeContext(state, type, p, ts) {
   if (type === 'turn_context' || (type === 'event_msg' && p.type === 'task_started')) {
+    if (p.type === 'task_started' || (p.turn_id && p.turn_id !== state.turnId)) state.awaitingCompactUsage = false;
     state.turnId = p.turn_id ?? (p.type === 'task_started' ? null : state.turnId);
     if (type === 'turn_context' && typeof p.model === 'string') state.model = p.model;
   }
@@ -156,8 +157,10 @@ function observeContext(state, type, p, ts) {
     const windowTokens = info.model_context_window ?? resolveModelContextWindow(state.model || state.run?.model,
       state.availableModels ?? readAvailableModels(state.codexHome))?.effectiveContextWindow;
     const context = computeContextTelemetry({ usedTokens, windowTokens, compactionCount: state.compactionCount,
+      afterCompactTokens: state.awaitingCompactUsage ? usedTokens : state.context?.afterCompactTokens,
       lastCompactedAt: state.lastCompactedAt, updatedAt: ts });
     if (!context) return false;
+    state.awaitingCompactUsage = false;
     state.context = context;
     return true;
   }
@@ -176,7 +179,10 @@ function observeContext(state, type, p, ts) {
   state.marker = { turnId, itemId, isItem, ts };
   state.compactionCount = (state.compactionCount ?? 0) + 1;
   state.lastCompactedAt = ts;
-  if (state.context) state.context = { ...state.context, compactionCount: state.compactionCount, lastCompactedAt: ts };
+  // A marker updates history, but the current sample still predates the compaction.
+  state.awaitingCompactUsage = true;
+  if (state.context) state.context = computeContextTelemetry({ ...state.context,
+    compactionCount: state.compactionCount, lastCompactedAt: ts, afterCompactTokens: null });
   if (state.included && !state.bridgeTelemetryOnly) {
     append(state, ts, 'context_compaction', {}, { status: 'completed', ...(itemId && { itemId }) });
   }

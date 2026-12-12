@@ -8,7 +8,7 @@ const path = require('node:path');
 const { createFakeCodexFixture, startMcpClient, measureStream } = require('./helpers/stdio.cjs');
 const { dispatch } = require('../src/mcp-server');
 const { RunStore } = require('../src/run-store');
-const { formatUsage } = require('../src/usage');
+const { computeContextTelemetry, formatUsage } = require('../src/usage');
 
 const SERVER_PATH = path.resolve(__dirname, '..', 'src', 'mcp-server.js');
 const UI_HTML_PATH = path.resolve(__dirname, '..', 'dist', 'ui.html');
@@ -202,18 +202,98 @@ function compactFixture(t) {
   return { store, dir, home };
 }
 
-test('wait, status and resumed start surface exact warning/critical pressure before the watcher polls', async t => {
-  const { store, dir, home } = compactFixture(t);
-  const threadId = 'thr-test-001';
-  const { runId } = store.createRun({ model: 'gpt-6.2-astra', cwd: dir });
-  store.addEvent(runId, { kind: 'thread_started', data: { threadId } });
-  store.finishRun(runId, { status: 'completed' });
+function rolloutFile(home, threadId) {
   const date = new Date();
   const day = path.join(home, 'sessions', String(date.getFullYear()), String(date.getMonth() + 1).padStart(2, '0'),
     String(date.getDate()).padStart(2, '0'));
   fs.mkdirSync(day, { recursive: true });
   const file = path.join(day, 'rollout-test-' + threadId + '.jsonl');
   fs.writeFileSync(file, JSON.stringify({ type: 'session_meta', payload: { id: threadId } }) + '\n', { flag: 'wx' });
+  return file;
+}
+
+test('fresh starts suggest a matching healthy thread without resuming it, even before the watcher polls', async t => {
+  const { store, dir, home } = compactFixture(t);
+  process.env.CODEX_CLI_PATH = createFakeCodexFixture(dir);
+  const threadId = 'warm';
+  const { runId } = store.createRun({ cwd: dir, conversationId: 'topic', threadId, title: 'Earlier work' });
+  store.updateRunContext(runId, computeContextTelemetry({ usedTokens: 960, windowTokens: 1000, updatedAt: 1 }));
+  store.finishRun(runId, { status: 'completed' });
+  const file = rolloutFile(home, threadId);
+  const tokens = (file, total_tokens, timestamp) => fs.appendFileSync(file, JSON.stringify({ type: 'event_msg', timestamp,
+    payload: { type: 'token_count', info: { last_token_usage: { total_tokens }, model_context_window: 1000 } } }) + '\n');
+  const args = { cwd: path.relative(process.cwd(), dir), conversation_id: ' topic ' };
+  assert.equal((await call(store, 'codex_start', args)).structuredContent.reusableThread, undefined);
+  tokens(file, 450);
+  const start = await call(store, 'codex_start', { ...args, prompt: 'new task' });
+  const done = await call(store, 'codex_wait', { run_id: start.structuredContent.activeRunId });
+  assert.equal(done.structuredContent.run.status, 'completed');
+  assert.equal(done.structuredContent.run.resumedFromThreadId, null);
+  assert.deepEqual(start.structuredContent.reusableThread,
+    { threadId, runId, title: 'Earlier work', usedPercent: 45, status: 'normal' });
+  assert.match(start.content[0].text, /Tip \[THREAD_REUSE\].*warm, 45% context.*resume_thread_id="warm"/);
+  // The new run has an older, healthy rollout but a critical estimate. The
+  // original candidate has also filled up since the first dispatch.
+  store.updateRunContext(start.structuredContent.activeRunId,
+    computeContextTelemetry({ usedTokens: 970, windowTokens: 1000, source: 'estimate' }));
+  tokens(rolloutFile(home, done.structuredContent.run.threadId), 300, new Date(1).toISOString());
+  tokens(file, 920);
+  const second = await call(store, 'codex_start', { ...args, prompt: 'another task' });
+  await call(store, 'codex_wait', { run_id: second.structuredContent.activeRunId });
+  assert.equal(second.structuredContent.reusableThread, undefined);
+});
+
+test('fresh starts skip busy, failed, ephemeral, unhealthy and handoff threads', async t => {
+  const { store, dir } = compactFixture(t);
+  process.env.CODEX_CLI_PATH = createFakeCodexFixture(dir);
+  const seed = (threadId, status, context) => {
+    const { runId } = store.createRun({ cwd: dir, conversationId: 'topic', threadId, ephemeral: threadId === 'temporary' });
+    if (context) store.updateRunContext(runId, computeContextTelemetry({ windowTokens: 1000, ...context }));
+    if (status !== 'running') store.finishRun(runId, { status });
+  };
+  seed('busy', 'completed');
+  seed('busy', 'running');
+  seed('failed', 'completed');
+  seed('failed', 'failed');
+  seed('temporary', 'completed');
+  seed('warning', 'completed', { usedTokens: 700 });
+  seed('critical', 'completed', { usedTokens: 900 });
+  seed('handoff', 'completed', { usedTokens: 650, compactionCount: 1, afterCompactTokens: 650 });
+  const start = await call(store, 'codex_start', { cwd: dir, conversation_id: 'topic', prompt: 'new task' });
+  const done = await call(store, 'codex_wait', { run_id: start.structuredContent.activeRunId });
+  assert.equal(done.structuredContent.run.status, 'completed');
+  assert.equal(start.structuredContent.reusableThread, undefined);
+  assert.doesNotMatch(start.content[0].text, /THREAD_REUSE/);
+});
+
+test('compact, wait and status recommend handoff after high post-compaction usage or repeated compactions', async t => {
+  const { store, dir } = compactFixture(t);
+  const threadId = 'full';
+  const { runId } = store.createRun({ cwd: dir, threadId });
+  store.finishRun(runId, { status: 'completed' });
+  fs.writeFileSync(path.join(dir, 'mock-app-server.json'), JSON.stringify({ last: { totalTokens: 167960 } }), { flag: 'wx' });
+  const check = result => {
+    assert.equal(result.structuredContent.context.handoffRecommended, true);
+    assert.match(result.structuredContent.contextAdvisory, /CONTEXT_HANDOFF_RECOMMENDED/);
+    assert.match(result.content[0].text, /CONTEXT_HANDOFF_RECOMMENDED/);
+    assert.doesNotMatch(result.content[0].text, /Continue by resuming/);
+  };
+  const compact = await call(store, 'codex_compact', { thread_id: threadId });
+  assert.equal(compact.structuredContent.context.usedPercent, 65);
+  check(compact);
+  const run_id = compact.structuredContent.activeRunId;
+  store.updateRunContext(run_id, computeContextTelemetry({ usedTokens: 700, windowTokens: 1000,
+    compactionCount: 2, afterCompactTokens: 300, source: 'app_server' }));
+  for (const name of ['codex_wait', 'codex_status']) check(await call(store, name, { run_id }));
+});
+
+test('wait, status and resumed start surface exact warning/critical pressure before the watcher polls', async t => {
+  const { store, dir, home } = compactFixture(t);
+  const threadId = 'thr-test-001';
+  const { runId } = store.createRun({ model: 'gpt-6.2-astra', cwd: dir });
+  store.addEvent(runId, { kind: 'thread_started', data: { threadId } });
+  store.finishRun(runId, { status: 'completed' });
+  const file = rolloutFile(home, threadId);
   process.env.CODEX_CLI_PATH = createFakeCodexFixture(dir);
   let latestId = runId;
   for (const [used, advisory] of [[700, 'CONTEXT_WARNING'], [850, 'CONTEXT_CRITICAL']]) {

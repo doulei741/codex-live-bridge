@@ -5,7 +5,7 @@ import { formatUsage, speedLabel } from './ui-utils.js';
 export type FileChange = { path: string; kind: string };
 export interface ContextTelemetry {
   usedTokens: number; windowTokens: number; usedPercent: number; remainingTokens: number;
-  status: 'normal' | 'warn' | 'critical'; source: string; compactionCount: number;
+  status: 'normal' | 'warn' | 'critical'; source: string; compactionCount: number; handoffRecommended?: boolean;
   lastCompactedAt: number | null; updatedAt: number; beforeCompactTokens?: number; afterCompactTokens?: number;
 }
 export interface RunSummary {

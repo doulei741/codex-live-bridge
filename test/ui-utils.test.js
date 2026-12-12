@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const { escapeHtml, renderMarkdown, prettifyCommand, formatItemDuration, fileUri, eventFilters,
   exportMarkdown, formatRunConfig, modelContext, updateOutputText, trimExpiredRows } = require('../ui/ui-utils.js');
 const { PollLoop } = require('../ui/poll-loop.js');
-const { formatContextUsage, contextRemindText } = require('../ui/ui-utils.js');
+const { cacheHitRate, formatContextUsage, contextRemindText, buildHandoffPrompt } = require('../ui/ui-utils.js');
 const { computeContextTelemetry } = require('../src/usage.js');
 
 test('context labels, Markdown snapshots and Gemini reminders use the selected thread telemetry', () => {
@@ -19,6 +19,47 @@ test('context labels, Markdown snapshots and Gemini reminders use the selected t
   assert.equal(contextRemindText({ ...run, ephemeral: true }), '');
   assert.equal(contextRemindText({ ...run, context: { ...context, status: 'normal' } }), '');
   assert.match(exportMarkdown(run, []), /- Context: 229\.0k \/ 258\.4k \(88\.6%, 29\.4k left\)/);
+});
+
+test('context labels include the latest valid cache rate and compaction count', () => {
+  const context = computeContextTelemetry({ usedTokens: 72000, windowTokens: 100000, compactionCount: 2 });
+  const usage = { input_tokens: 5000, cached_input_tokens: 4800 };
+  assert.equal(cacheHitRate(usage), 96);
+  assert.equal(formatContextUsage(null, usage), '上下文 待统计 · 缓存 96%');
+  assert.equal(formatContextUsage(context, usage), '上下文 72% · 72.0k / 100.0k · 缓存 96% · 已压缩 2 次');
+  assert.equal(formatContextUsage(context), '上下文 72% · 72.0k / 100.0k · 已压缩 2 次');
+  assert.equal(formatContextUsage(context, { input_tokens: 0 }), formatContextUsage(context));
+  assert.match(formatContextUsage(context, { input_tokens: 5, cached_input_tokens: 0 }), /缓存 0%/);
+});
+
+test('handoff reminders take priority even below the normal warning threshold', () => {
+  const context = { usedPercent: 65, compactionCount: 1, handoffRecommended: true, status: 'normal' };
+  const reminder = contextRemindText({ threadId: 'T1', context });
+  assert.match(reminder, /T1.*compacted 1x.*65%/);
+  assert.match(reminder, /handoff summary.*fresh Codex thread.*omit resume_thread_id/);
+  assert.doesNotMatch(reminder, /codex_compact/);
+  assert.equal(contextRemindText({ threadId: 'T1', ephemeral: true, context }), '');
+});
+
+test('handoff prompt includes recent work and unique paths without dumping raw prompts or commands', () => {
+  const context = computeContextTelemetry({ usedTokens: 72000, windowTokens: 100000, compactionCount: 2 });
+  const turns = [
+    { run: { title: 'Review', conversationTitle: 'Widget', threadId: 'T1', filesChanged: [{ path: 'a.js' }],
+      finalOutput: 'Old answer', prompt: 'Raw prompt' }, events: [{ kind: 'command', data: { output: 'Build log' } }] },
+    { run: { title: 'Repair', cwd: '/work', threadId: 'T1', filesChanged: [{ path: 'a.js' }, { path: 'b.js' }],
+      context, finalOutput: 'Verified fixes. ' + 'x'.repeat(8000) } },
+    { run: { title: 'Retest', cwd: '/work', resumedFromThreadId: 'T1', status: 'running' } },
+  ];
+  const handoff = buildHandoffPrompt(turns);
+  for (const part of ['fresh Codex thread', 'omit resume_thread_id', 'Widget', '/work', 'T1', '72%', 'compacted 2x',
+    'a.js', 'b.js', 'Repair', 'Retest', 'Verified fixes.']) assert.ok(handoff.includes(part), part);
+  assert.equal(handoff.match(/a\.js/g).length, 1);
+  assert.doesNotMatch(handoff, /Old answer|Raw prompt|Build log|undefined/);
+  assert.ok(handoff.length < 3000);
+  assert.equal(buildHandoffPrompt([]), '');
+  const legacy = buildHandoffPrompt([{ title: 'Legacy', cwd: '/old' }]);
+  assert.match(legacy, /Legacy/);
+  assert.doesNotMatch(legacy, /undefined|null|NaN/);
 });
 
 test('command previews unwrap only recognized PowerShell/cmd invocations and preserve arguments', () => {

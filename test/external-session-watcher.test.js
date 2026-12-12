@@ -178,6 +178,29 @@ test('external timelines and bridge-only telemetry deduplicate both compaction r
   }
 });
 
+test('rollout handoff follows the post-compact reading and later compaction markers', t => {
+  const f = fixture(t);
+  const tokens = (total_tokens, ts) => event('token_count', { info: {
+    model_context_window: 1000, last_token_usage: { total_tokens },
+  } }, ts);
+  const file = f.write('now-handoff', meta('handoff') + begin() + tokens(880, 1) + record('compacted', {}, 2));
+  const read = () => {
+    f.watcher.scan();
+    const context = f.store.getRun('ext-handoff').context;
+    assert.deepEqual(readThreadRolloutContext('handoff', { now: start, codexHome: path.dirname(f.watcher.root) }), context);
+    return context;
+  };
+  assert.equal(read().handoffRecommended, false);
+  f.append(file, tokens(650, 3));
+  assert.equal(read().handoffRecommended, true);
+  f.append(file, tokens(710, 4));
+  assert.equal(read().handoffRecommended, false);
+  f.append(file, record('compacted', {}, 5));
+  assert.equal(read().handoffRecommended, true);
+  f.append(file, begin() + tokens(660, 6));
+  assert.equal(read().handoffRecommended, false);
+});
+
 test('synchronous refresh finds older dates, tails appends and ignores unfinished JSON', t => {
   const f = fixture(t);
   const file = f.write('stamp-late-thread', meta('late-thread') + record('turn_context', { model: 'custom' })

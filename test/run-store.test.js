@@ -20,6 +20,32 @@ function log(text) {
   return { kind: 'system_log', data: { level: 'info', text } };
 }
 
+test('reusable threads respect workspace, conversation, exclusions and the most recent persistent turn', () => {
+  const store = new RunStore();
+  const options = { ...runOptions, cwd: 'E:\\Work\\Repo', conversationId: 'review' };
+  const find = overrides => store.findReusableThread({ cwd: 'e:/work/./repo/', conversationId: ' review ', ...overrides });
+  store.upsertExternal({ ...options, runId: 'ext-cli', threadId: 'cli', startedAt: 1, finishedAt: 2,
+    status: 'completed', filesChanged: [], eventCount: 0 }, []);
+  const finish = (args, status = 'completed') => {
+    const { runId } = store.createRun({ ...options, threadId: 'bridge', ...args });
+    store.finishRun(runId, { status });
+    return runId;
+  };
+  const runId = finish({});
+  finish({ threadId: 'temporary', ephemeral: true });
+  finish({ threadId: 'other', cwd: 'e:/other/repo' });
+  finish({ threadId: 'unrelated', conversationId: 'different' });
+  assert.deepEqual(find(), { threadId: 'bridge', runId, title: options.title, usedPercent: null, status: 'normal' });
+  assert.equal(find({ cwd: '' }), null);
+  assert.equal(find({ conversationId: ' ' }), null);
+  assert.equal(find({ excludeRunId: runId }).threadId, 'cli');
+  assert.equal(find({ excludeThreadId: 'bridge' }).threadId, 'cli');
+  finish({}, 'failed');
+  assert.equal(find().threadId, 'cli');
+  store.createRun({ ...options, resumedFromThreadId: 'cli' });
+  assert.equal(find(), null);
+});
+
 test('context updates are isolated, persisted and only notify for meaningful changes', t => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-bridge-context-store-'));
   const store = new RunStore({ dataDir, availableModels: [{ slug: 'test', contextWindow: 1000, effectiveContextWindow: 950 }] });

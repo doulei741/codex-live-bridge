@@ -567,7 +567,10 @@ function startCodexCompact({
       ? `: ${before.usedTokens.toLocaleString('en-US')} (${before.usedPercent}%) → ${after.usedTokens.toLocaleString('en-US')} (${after.usedPercent}%) tokens`
       : '';
     runStore.updateRunContext(runId, after || null);
-    finish('completed', 0, null, `Context compacted${change}. Continue by resuming thread ${threadId}.`);
+    const next = after?.handoffRecommended
+      ? 'Write a short handoff summary and start a fresh Codex thread.'
+      : `Continue by resuming thread ${threadId}.`;
+    finish('completed', 0, null, `Context compacted${change}. ${next}`);
   }
 
   function onMessage(line) {

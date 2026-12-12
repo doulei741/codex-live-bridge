@@ -6,7 +6,8 @@ const { createHash, randomUUID } = require('node:crypto');
 const { extractChangedFiles } = require('./event-parser');
 const { FILE_LOCK_ERRORS, publishSnapshot, retryFileLock } = require('./atomic-json');
 const { withWriteLock, resolveModelContextWindow } = require('./settings-store');
-const { computeContextTelemetry, reconcileRolloutContext } = require('./usage');
+const { computeContextTelemetry, reconcileRolloutContext, shouldRecommendHandoff } = require('./usage');
+const { normalizeWorkspacePath } = require('./workspace-key');
 
 const MAX_EVENTS = 2_000;
 const MAX_RUNS = 50;
@@ -272,6 +273,34 @@ class RunStore {
     return entry ? this.getRun(entry.run.runId) : null;
   }
 
+  findReusableThread({ cwd, conversationId, excludeRunId, excludeThreadId }, readContext) {
+    const id = conversationId?.trim();
+    const workspace = normalizeWorkspacePath(cwd ?? '').key;
+    if (!id || !workspace) return null;
+    const checked = new Set();
+    const unhealthy = context => context && (context.status !== 'normal' || context.handoffRecommended);
+    for (const { run } of this.#newestFirst()) {
+      const { threadId } = run;
+      if (run.ephemeral || typeof threadId !== 'string' || !threadId.trim() || threadId === excludeThreadId ||
+          checked.has(threadId) || run.runId === excludeRunId || run.conversationId?.trim() !== id ||
+          normalizeWorkspacePath(run.cwd ?? '').key !== workspace) continue;
+      checked.add(threadId);
+      if (this.hasActiveRunForThread(threadId)) continue;
+      // A legacy continuation can omit the conversation ID. Use its current health,
+      // but never follow an old binding into a different workspace or conversation.
+      const latest = this.#detail(this.#latestThreadEntry(threadId, { persistentOnly: true }));
+      if (latest.status !== 'completed' || latest.runId === excludeRunId || normalizeWorkspacePath(latest.cwd ?? '').key !== workspace ||
+          (latest.conversationId && latest.conversationId.trim() !== id)) continue;
+      const context = readContext ? readContext(threadId, latest) : latest.context;
+      // Reconciliation prefers exact readings over estimates. Only a newer
+      // reading can clear a previous warning for a reuse suggestion.
+      if (unhealthy(context) || (unhealthy(latest.context) && !(context?.updatedAt > latest.context.updatedAt))) continue;
+      return { threadId, runId: latest.runId, title: latest.title, usedPercent: context?.usedPercent ?? null,
+        status: context?.status ?? 'normal' };
+    }
+    return null;
+  }
+
   hasActiveRunForThread(threadId, mode) {
     if (!threadId) return false;
     for (const { run } of this.#runs.values()) {
@@ -292,7 +321,7 @@ class RunStore {
     const { run } = entry;
     const previous = run.context;
     if (context?.source === 'rollout') context = reconcileRolloutContext(previous, context, run);
-    const keys = ['usedTokens', 'windowTokens', 'compactionCount', 'status', 'source'];
+    const keys = ['usedTokens', 'windowTokens', 'compactionCount', 'status', 'source', 'handoffRecommended'];
     const changed = keys.some(key => previous?.[key] !== context?.[key]);
     if (!changed && (!context || ['updatedAt', 'lastCompactedAt', 'beforeCompactTokens', 'afterCompactTokens']
       .every(key => previous?.[key] === context[key]))) return false;
@@ -533,7 +562,8 @@ class RunStore {
       durationMs: run.finishedAt === null ? Math.max(0, Date.now() - run.startedAt) : run.durationMs,
       filesChanged: run.filesChanged.map(change => ({ ...change })),
       usage: run.usage && { ...run.usage },
-      context: run.context ? { ...run.context } : null,
+      context: run.context ? { ...run.context,
+        handoffRecommended: run.context.handoffRecommended ?? shouldRecommendHandoff(run.context) } : null,
     };
   }
 

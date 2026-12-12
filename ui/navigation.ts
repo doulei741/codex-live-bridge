@@ -17,11 +17,11 @@ export interface Thread {
 }
 export function primary(thread: Thread) { return thread.active || thread.latest; }
 function setContextPill(pill: HTMLElement, context: RunSummary['context']) {
-  pill.hidden = !context || context.status === 'normal';
+  pill.hidden = !context || (context.status === 'normal' && !context.handoffRecommended);
   if (!context || pill.hidden) return;
-  pill.dataset.status = context.status;
-  setText(pill, context.usedPercent + '%');
-  pill.title = '上下文用量 ' + context.usedPercent + '%';
+  pill.dataset.status = context.handoffRecommended ? 'critical' : context.status;
+  setText(pill, context.handoffRecommended ? '换新' : context.usedPercent + '%');
+  pill.title = '上下文用量 ' + context.usedPercent + '%' + (context.handoffRecommended ? ' · 建议交接开新对话' : '');
   pill.setAttribute('aria-label', pill.title);
 }
 
@@ -79,7 +79,7 @@ export class Navigation {
       const r = primary(t);
       const { context } = contextTarget(t);
       return [t.id, t.title, t.cwd, t.turns.length, r.runId, r.threadId, r.conversationId, r.status, r.finishedAt, r.model, r.reasoningEffort, r.serviceTier, t.external,
-        context?.status === 'normal' ? null : context?.usedPercent];
+        context?.handoffRecommended, context?.status === 'normal' && !context.handoffRecommended ? null : context?.usedPercent];
     })]);
     if (key !== this.sidebarKey) {
       this.sidebarKey = key;

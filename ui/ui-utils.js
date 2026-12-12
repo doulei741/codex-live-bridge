@@ -91,16 +91,26 @@ function formatItemDuration(ms) {
   return Number((Math.max(0, ms) / 1000).toFixed(1)) + 's';
 }
 
-const { compact, formatContextSummary, formatUsage } = require('../src/usage.js');
+const { cacheHitRate, compact, formatContextSummary, formatUsage } = require('../src/usage.js');
+const { contextTarget } = require('./threads.js');
 
-function formatContextUsage(context) {
-  if (!context) return '上下文 待统计';
-  return `上下文 ${context.usedPercent}% · ${compact(context.usedTokens)} / ${compact(context.windowTokens)}`;
+function formatContextUsage(context, usage) {
+  const rate = cacheHitRate(usage);
+  const label = context ? `上下文 ${context.usedPercent}% · ${compact(context.usedTokens)} / ${compact(context.windowTokens)}`
+    : '上下文 待统计';
+  return label + (rate != null ? ` · 缓存 ${rate}%` : '')
+    + (context?.compactionCount > 0 ? ` · 已压缩 ${context.compactionCount} 次` : '');
 }
 
 function contextRemindText(run) {
   const { context, threadId } = run || {};
-  if (!threadId || run.ephemeral || !context || !['warn', 'critical'].includes(context.status)) return '';
+  if (!threadId || run.ephemeral || !context) return '';
+  if (context.handoffRecommended) {
+    return `Codex thread ${threadId} has already been compacted ${context.compactionCount}x and is at ${context.usedPercent}% context. `
+      + 'Please write a concise handoff summary covering edits, files, constraints, remaining work and verification, '
+      + 'then start a fresh Codex thread with it (omit resume_thread_id) instead of compacting again.';
+  }
+  if (!['warn', 'critical'].includes(context.status)) return '';
   return `Codex thread ${threadId} is at ${context.usedPercent}% context (${compact(context.usedTokens)}/${compact(context.windowTokens)}). `
     + `Please prioritize calling codex_compact(${JSON.stringify({ thread_id: threadId })}) before sending further resumed turns.`;
 }
@@ -209,13 +219,39 @@ function buildThreadReport(turns) {
   return ['# ' + title, ...sections].join('\n\n');
 }
 
+const clip = (s, n) => s && s.length > n ? s.slice(0, n - 1) + '…' : s;
+
+function buildHandoffPrompt(turns) {
+  if (!turns?.length) return '';
+  const runs = turns.map(turn => turn.run || turn);
+  const latest = runs.at(-1);
+  const active = runs.findLast(run => run.status === 'running');
+  const { threadId, context } = contextTarget({ turns: runs, active, latest });
+  const title = runs.findLast(run => run.conversationTitle?.trim())?.conversationTitle || runs[0].title;
+  const lines = ['# Codex handoff', '', 'Continue this task in a fresh Codex thread (omit resume_thread_id).',
+    'Check the current changes and verification results before continuing the remaining work.', '',
+    '- Task: ' + clip(title || 'Codex', 160), '- Workspace: ' + ((active || latest).cwd || runs[0].cwd || '—')];
+  if (threadId) lines.push('- Previous thread: ' + threadId);
+  if (context) lines.push('- ' + formatContextSummary(context));
+
+  const files = new Set(runs.flatMap(run => (run.filesChanged || []).map(file => file.path)).filter(Boolean));
+  if (files.size) lines.push('', '## Changed files', '', clip(Array.from(files, path => '- ' + path).join('\n'), 1200));
+  lines.push('', '## Recent turns', '');
+  for (const run of runs.slice(-3)) {
+    lines.push('- ' + clip(run.title || run.runId || 'Codex', 160) + (run.status ? ' · ' + run.status : ''));
+  }
+  const answer = runs.findLast(run => run.mode !== 'compact' && run.finalOutput?.trim())?.finalOutput;
+  if (answer) lines.push('', '## Latest answer', '', '> ' + clip(answer.trim(), 1200).replace(/\r?\n/g, '\n> '));
+  return lines.join('\n');
+}
+
 function modelContext(run) {
   const files = (run.filesChanged || []).map(f => f.kind + ' ' + f.path).join('\n');
-  const clip = (s, n) => s && s.length > n ? s.slice(0, n - 1) + '…' : s;
   return ['Codex · ' + clip(run.title, 160), run.runId + ' · ' + run.status, formatRunConfig(run),
     files && 'Files:\n' + clip(files, 1200), run.error && 'Error:\n' + clip(run.error, 1000),
     clip(run.finalOutput || run.stderr, 2200)].filter(Boolean).join('\n\n');
 }
 
-module.exports = { escapeHtml, renderMarkdown, prettifyCommand, formatItemDuration, formatUsage, formatContextUsage, contextRemindText, speedLabel, formatRunConfig,
-  fileUri, toFileUri: fileUri, eventFilters, exportMarkdown, buildThreadReport, modelContext, updateOutputText, trimExpiredRows };
+module.exports = { escapeHtml, renderMarkdown, prettifyCommand, formatItemDuration, formatUsage, cacheHitRate, formatContextUsage,
+  contextRemindText, speedLabel, formatRunConfig, fileUri, toFileUri: fileUri, eventFilters, exportMarkdown, buildThreadReport,
+  buildHandoffPrompt, modelContext, updateOutputText, trimExpiredRows };

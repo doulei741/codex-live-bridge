@@ -3,7 +3,7 @@ import { looseObject, boolean, optional } from 'zod/mini';
 import { button, clockDuration, element, setText, type TimelineEvent } from './timeline';
 import { setupSettings, type SettingsSummary, type SettingsResult } from './settings';
 import { PollLoop } from './poll-loop.js';
-import { buildThreadReport, contextRemindText, fileUri, formatContextUsage, modelContext } from './ui-utils.js';
+import { buildHandoffPrompt, buildThreadReport, contextRemindText, fileUri, formatContextUsage, modelContext } from './ui-utils.js';
 import { compact } from '../src/usage.js';
 import { Navigation, primary, type Thread } from './navigation';
 import { contextTarget } from './threads.js';
@@ -23,6 +23,7 @@ const kill = $<HTMLButtonElement>('btn-kill');
 const search = $<HTMLInputElement>('search-input');
 const expand = $<HTMLButtonElement>('btn-expand-all');
 const compactButton = $<HTMLButtonElement>('btn-compact');
+const handoffButton = $<HTMLButtonElement>('btn-handoff');
 const remindButton = $<HTMLButtonElement>('btn-remind-compact');
 const pendingCompactions = new Set<string>();
 let compactError: { threadId: string; message: string } | undefined;
@@ -108,14 +109,15 @@ function fileChip(f: FileChange, cwd: string) {
   return chip;
 }
 
-function exportThread(btn: HTMLButtonElement) {
+function exportThread(btn: HTMLButtonElement, format = buildThreadReport) {
   if (!current || pendingTurn()) return;
   const turns = current.turns.map(r => {
     const v = views.get(r.runId)!;
     return { run: { ...v.detail!, ...r }, events: v.timeline.events };
   });
-  void copyText(buildThreadReport(turns), btn);
+  void copyText(format(turns), btn);
 }
+handoffButton.addEventListener('click', () => exportThread(handoffButton, buildHandoffPrompt));
 async function attach(run: RunDetail, btn: HTMLButtonElement) {
   if (!app.getHostCapabilities()?.updateModelContext) return;
   try {
@@ -137,6 +139,7 @@ function controls() {
   $('timeline-hint').hidden = !current || (!query && filter === 'all') || timelines.some(t => t.hasMatch);
   setText($('timeline-hint'), '没有匹配的步骤。');
   const loading = !!pendingTurn();
+  handoffButton.disabled = loading;
   for (const view of views.values()) view.export.disabled = loading;
 }
 
@@ -151,21 +154,27 @@ function renderContext(thread?: Thread) {
   const bar = $('context-bar');
   bar.hidden = !thread;
   if (!thread) return;
-  const { threadId, context } = contextTarget(thread);
+  const { threadId, context, run } = contextTarget(thread);
   const label = $('context-label');
-  setText(label, formatContextUsage(context));
+  setText(label, formatContextUsage(context, run.usage));
   const source = context?.source === 'estimate' ? '估算' : context?.source === 'app_server' ? 'Codex app-server' : 'Codex rollout';
   label.title = context ? `剩余 ${compact(context.remainingTokens)} tokens · 来源 ${source} · 已压缩 ${context.compactionCount} 次` : '';
-  const status = context?.status || 'unknown';
+  const handoff = context?.handoffRecommended;
+  const status = handoff ? 'handoff' : context?.status || 'unknown';
   bar.dataset.status = status;
   const meter = bar.querySelector<HTMLElement>('[role="progressbar"]')!;
   if (context) meter.setAttribute('aria-valuenow', String(context.usedPercent));
   else meter.removeAttribute('aria-valuenow');
   (meter.firstElementChild as HTMLElement).style.width = (context?.usedPercent || 0) + '%';
   const badge = $('context-badge');
-  badge.hidden = status !== 'warn' && status !== 'critical';
-  setText(badge, status === 'critical' ? '即将占满 · 优先压缩' : status === 'warn' ? '建议压缩' : '');
+  badge.hidden = !context || status === 'normal';
+  badge.dataset.status = handoff ? 'critical' : status;
+  setText(badge, handoff ? '建议交接换新' : status === 'critical' ? '即将占满 · 优先压缩' : status === 'warn' ? '建议压缩' : '');
+  handoffButton.hidden = badge.hidden;
   remindButton.hidden = badge.hidden || !threadId || !connected || !app.getHostCapabilities()?.updateModelContext;
+  const reminder = handoff ? '提醒交接换新' : '提醒 Gemini';
+  if (remindButton.dataset.originalLabel) remindButton.dataset.originalLabel = reminder;
+  else setText(remindButton, reminder);
   const active = thread.activeRuns.filter(r => threadId && (r.threadId === threadId || r.resumedFromThreadId === threadId));
   const compacting = pendingCompactions.has(threadId) || active.some(r => r.mode === 'compact');
   const reason = !threadId ? '当前会话无持久 threadId，无法压缩' : compacting ? '上下文压缩正在进行中'

@@ -108,6 +108,9 @@ for (const theme of ['light', 'dark']) {
   test(`context indicators and one-click demo compaction fit each width in ${theme} mode`, async t => {
     const page = await browser.newPage();
     t.after(() => page.close());
+    await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async text => { window.copied = text; } },
+    }));
     const demo = pathToFileURL(path.join(__dirname, '../dist/ui.html'));
     demo.search = 'demo=1&theme=' + theme;
     for (const width of [360, 520, 780, 1024]) {
@@ -116,11 +119,13 @@ for (const theme of ['light', 'dark']) {
       const bar = page.locator('#context-bar');
       const meter = bar.getByRole('progressbar');
       const button = bar.locator('#btn-compact');
+      const handoff = bar.locator('#btn-handoff');
       const badge = bar.locator('#context-badge');
       const label = bar.locator('#context-label');
       await bar.waitFor();
       assert.equal(await page.locator('html').getAttribute('data-theme'), theme);
-      assert.equal(await label.innerText(), '上下文 42.7% · 110.4k / 258.4k');
+      assert.equal(await label.innerText(), '上下文 42.7% · 110.4k / 258.4k · 缓存 96%');
+      assert.ok(await handoff.isHidden());
       assert.equal(await meter.getAttribute('aria-valuenow'), '42.7');
       assert.equal(await meter.getAttribute('aria-valuemin'), '0');
       assert.equal(await meter.getAttribute('aria-valuemax'), '100');
@@ -129,6 +134,7 @@ for (const theme of ['light', 'dark']) {
       assert.equal(await page.locator('.active-run .context-pill:visible').count(), 1);
       await page.locator('.active-run').filter({ hasText: 'roadshow-ppt' }).click();
       assert.equal(await badge.innerText(), '建议压缩');
+      assert.ok(await handoff.isVisible());
       assert.equal(await meter.getAttribute('aria-valuenow'), '74');
       assert.ok(await button.isDisabled());
       await verifyWidth(page, width);
@@ -140,6 +146,7 @@ for (const theme of ['light', 'dark']) {
         await row.click();
       }
       assert.equal(await badge.innerText(), '即将占满 · 优先压缩');
+      assert.ok(await handoff.isEnabled());
       assert.equal(await meter.getAttribute('aria-valuenow'), '88.6');
       assert.ok(await button.isEnabled() && await bar.locator('#btn-remind-compact').isHidden());
       assert.match(await label.getAttribute('title'), /剩余 29\.4k tokens.*Codex rollout.*0 次/);
@@ -147,7 +154,8 @@ for (const theme of ['light', 'dark']) {
       await verifyWidth(page, width);
       await button.click();
       assert.equal(await meter.getAttribute('aria-valuenow'), '14.2');
-      assert.equal(await label.innerText(), '上下文 14.2% · 36.7k / 258.4k');
+      assert.equal(await label.innerText(), '上下文 14.2% · 36.7k / 258.4k · 已压缩 1 次');
+      assert.ok(await handoff.isHidden());
       assert.match(await label.getAttribute('title'), /已压缩 1 次/);
       assert.ok(await badge.isHidden() && await button.isEnabled());
       const turns = page.locator('.dialogue-turn');
@@ -158,6 +166,26 @@ for (const theme of ['light', 'dark']) {
       assert.equal(await turns.last().locator('.step-summary').innerText(), '229.0k → 36.7k (已释放 192.3k)');
       assert.match(await turns.last().locator('.turn-usage').innerText(), /上下文 14\.2%/);
       await verifyWidth(page, width);
+
+      if (width < 780) await page.locator('#run-select').selectOption('history-sync');
+      else {
+        const row = page.locator('.sidebar-item').filter({ hasText: '跨窗口历史同步' });
+        const pill = row.locator('.context-pill');
+        assert.equal(await pill.getAttribute('data-status'), 'critical');
+        assert.match(await pill.getAttribute('title'), /建议交接开新对话/);
+        await row.click();
+      }
+      assert.equal(await label.innerText(), '上下文 72% · 186.0k / 258.4k · 缓存 96% · 已压缩 2 次');
+      assert.equal(await badge.innerText(), '建议交接换新');
+      assert.equal(await badge.getAttribute('data-status'), 'critical');
+      assert.equal(await handoff.innerText(), '复制交接');
+      await verifyWidth(page, width);
+      await handoff.click();
+      assert.equal(await handoff.innerText(), '已复制');
+      const copied = await page.evaluate(() => window.copied);
+      for (const part of ['omit resume_thread_id', 'bridge-sync', 'compacted 2x', 'src/run-store.js', '还需在两个窗口验证']) {
+        assert.ok(copied.includes(part), part);
+      }
     }
   });
 }
@@ -331,6 +359,28 @@ test('host capabilities gate reminders and compaction respects pending RPCs and 
   await panel.locator('.dialogue-turn .compact-mode-badge:visible').waitFor();
   assert.equal(await compact.innerText(), '压缩中…');
   assert.ok(await compact.isDisabled());
+});
+
+test('a high post-compact reading overrides a normal badge and sends a handoff reminder', async t => {
+  const { page, panel, store, live, nextPoll, call, deliver } = await openMonitor(t, browser, { updateModelContext: { text: {} } });
+  const threadId = 'fixture-handoff';
+  store.addEvent(live.runId, { kind: 'thread_started', data: { threadId } });
+  store.updateRunContext(live.runId, computeContextTelemetry({
+    usedTokens: 650, afterCompactTokens: 650, windowTokens: 1000, compactionCount: 1,
+  }));
+  const pending = await nextPoll();
+  await deliver(pending, await call(pending.params));
+  const remind = panel.locator('#btn-remind-compact');
+  await remind.filter({ hasText: '提醒交接换新' }).waitFor();
+  assert.equal(await panel.locator('#context-badge').innerText(), '建议交接换新');
+  assert.equal(await panel.locator('.active-run .context-pill').getAttribute('data-status'), 'critical');
+  await page.setViewportSize({ width: 360, height: 800 });
+  await verifyWidth(panel, 360);
+  await remind.click();
+  await remind.filter({ hasText: '已提醒' }).waitFor();
+  const instruction = await page.evaluate(() => window.requests.find(r => r.method === 'ui/update-model-context').params.content[0].text);
+  assert.match(instruction, /fixture-handoff.*65%.*fresh Codex thread.*omit resume_thread_id/);
+  assert.doesNotMatch(instruction, /codex_compact/);
 });
 
 test('an ephemeral turn shows its token count without resume, compact or reminder actions', async t => {

@@ -72,7 +72,7 @@ const tools = [
   },
   {
     name: 'codex_compact',
-    description: "Compact a Codex thread's context window using native Codex compaction so resumed turns avoid context overflow. Call proactively when codex_wait/codex_status reports CONTEXT_WARNING (>=70%) or CONTEXT_CRITICAL (>=85%).",
+    description: "Compact a Codex thread's context window using native Codex compaction so resumed turns avoid context overflow. Call proactively when codex_wait/codex_status reports CONTEXT_WARNING (>=70%) or CONTEXT_CRITICAL (>=85%). For CONTEXT_HANDOFF_RECOMMENDED, start a fresh thread with a handoff summary.",
     inputSchema: {
       type: 'object',
       properties: { ...compactTarget, cwd: string, conversation_id: string, conversation_title: string,
@@ -320,11 +320,12 @@ function policyFeedback(run) {
   return applied.length ? `Policy applied${scope}: ${runConfigText(run)} (${applied.join(', ')}).` : '';
 }
 
-function startResult(action, state, activeRunId, summary, context, threadId) {
+function startResult(action, state, activeRunId, summary, context, threadId, reusableThread) {
   const advisory = formatContextAdvisory(context, threadId);
   const payload = {
     action, activeRunId, settingsSummary: summary, runs: state.runs, selectedRun: state.selectedRun, events: [], nextSeq: 0,
     ...(context ? { context } : {}),
+    ...(reusableThread && { reusableThread }),
   };
   // Reserve enough room for cursor growth and JSON separators when appending events.
   const budget = MAX_START_BYTES - 64;
@@ -332,6 +333,7 @@ function startResult(action, state, activeRunId, summary, context, threadId) {
   if (bytes > budget) {
     payload.runs = payload.runs.slice(0, 50).map(previewRun);
     payload.selectedRun = previewRun(payload.selectedRun);
+    if (reusableThread?.title) payload.reusableThread = { ...reusableThread, title: truncateText(reusableThread.title, 120) };
     bytes = jsonBytes(payload);
   }
   for (const event of state.events) {
@@ -345,7 +347,10 @@ function startResult(action, state, activeRunId, summary, context, threadId) {
     : `Opened Codex Live monitor. Next dispatch [${runConfigText({
       model: summary.effectiveModel, reasoningEffort: summary.effectiveEffort, serviceTier: summary.effectiveServiceTier,
     })}].`;
-  return toolResult([advisory, text, action === 'started' && policyFeedback(state.selectedRun)].filter(Boolean).join('\n'), payload);
+  const tip = reusableThread && `Tip [THREAD_REUSE]: Conversation already has an idle healthy Codex thread (${reusableThread.threadId}`
+    + (reusableThread.usedPercent != null ? `, ${reusableThread.usedPercent}% context` : '')
+    + `). For same-task follow-ups, pass resume_thread_id="${reusableThread.threadId}" to reuse warm context and maximize prompt cache hits.`;
+  return toolResult([advisory, text, action === 'started' && policyFeedback(state.selectedRun), tip].filter(Boolean).join('\n'), payload);
 }
 
 function buildReviewPrompt(prompt, focus) {
@@ -465,6 +470,14 @@ async function callTool(store, { name, arguments: args = {} }, client) {
         const activeRunId = state.runs.find(run => run.status === 'running')?.runId ?? null;
         return startResult('monitor', state, activeRunId, summary, context, threadId);
       }
+      let reusableThread;
+      if (!threadId && args.conversation_id?.trim()) {
+        try {
+          store.sync();
+          reusableThread = store.findReusableThread({ cwd: target.cwd, conversationId: args.conversation_id }, currentThreadContext);
+          if (reusableThread && !isValidResumeThreadId(reusableThread.threadId)) reusableThread = null;
+        } catch { /* Unreadable history must not prevent a new dispatch. */ }
+      }
       const run = startCodexRun({
         settings: config.settings, fieldScopes: config.fieldScopes, localConfig: config.localConfig, availableModels: config.availableModels,
         runStore: store, prompt: effectivePrompt, cwd: target.cwd,
@@ -474,7 +487,7 @@ async function callTool(store, { name, arguments: args = {} }, client) {
         reasoningEffort: args.reasoning_effort, serviceTier: args.service_tier, skipGitRepoCheck: args.skip_git_repo_check,
         timeoutMs: args.timeout_ms, resumeThreadId: args.resume_thread_id,
       });
-      return startResult('started', getState(store, { selected_run_id: run.runId, limit: 20 }), run.runId, summary, context, threadId);
+      return startResult('started', getState(store, { selected_run_id: run.runId, limit: 20 }), run.runId, summary, context, threadId, reusableThread);
     }
     case 'codex_wait':
       return waitForResult(store, args.run_id, waitDuration(args));

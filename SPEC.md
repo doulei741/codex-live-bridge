@@ -186,6 +186,7 @@ interface RunSummary {
     status: 'normal' | 'warn' | 'critical';
     source: 'rollout' | 'app_server' | 'estimate';
     compactionCount: number;
+    handoffRecommended?: boolean; // Older snapshots can omit this derived signal.
     lastCompactedAt: number | null;
     beforeCompactTokens?: number;
     afterCompactTokens?: number;
@@ -297,6 +298,8 @@ Both tools return `localConfig` and `availableModels` alongside the following fi
 
 - Native compaction uses the installed Codex app-server over stdio on all supported platforms. The bridge uses the upstream lifecycle and the monitor’s existing MCP Apps SDK for host reminders. Both upstream projects publish protocol implementations and tests. [App-server protocol and setup](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md) · [Native compaction tests](https://github.com/openai/codex/blob/main/codex-rs/app-server/tests/suite/v2/compaction.rs) · [MCP Apps context-update examples](https://github.com/modelcontextprotocol/ext-apps/blob/main/src/app.examples.ts)
 
+- The [Codex usage schema](https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/schema/typescript/v2/TokenUsageBreakdown.ts) exposes input and cached input separately. Reuse those counters, the bridge’s conversation bindings and its existing Markdown exporter. The [Codex terminal status line](https://github.com/openai/codex/blob/main/codex-rs/tui/src/bottom_pane/status_line_setup.rs) targets the Rust TUI. The embedded monitor can build a local handoff from loaded turns without a second process or a model call.
+
 - Reuse the installed Apache-2.0 Codex CLI for session storage, resume and speed selection. Its [exec parser](https://github.com/openai/codex/blob/main/codex-rs/exec/src/cli.rs) accepts config overrides, and its [model catalog types](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/openai_models.rs) supply per-model tier descriptions. The bridge reads three top-level TOML scalars. A [general TOML parser](https://github.com/iarna/iarna-toml/blob/latest/lib/toml-parser.js) would add runtime modules. The MIT-licensed [AI SDK Codex CLI provider](https://github.com/ben-vargas/ai-sdk-provider-codex-cli/blob/main/package.json) is an ESM provider with AI SDK dependencies and a Node 22 minimum. The existing CommonJS runner can pass the same override on Node 20 without that dependency.
 - Use Node's built-in timers and filesystem APIs in the CommonJS server. The Windows rename fallback in graceful-fs is asynchronous and expects an absent destination. The bridge publishes replacements synchronously with bounded retries. [Node timers](https://github.com/nodejs/node/blob/main/lib/timers.js) · [graceful-fs rename implementation](https://github.com/isaacs/node-graceful-fs/blob/main/polyfills.js)
 - Reviewed MIT-licensed node-tail 2.2.6, which attaches a Tail instance to a known file. The bridge needs discovery across date directories, shared byte budgets and session ownership, so it uses Node filesystem primitives and the existing event schema. [node-tail documentation](https://github.com/lucagrulla/node-tail) · [implementation](https://github.com/lucagrulla/node-tail/blob/master/src/tail.js)
@@ -319,9 +322,32 @@ Historical runs retain their own measurements. When compaction succeeds before a
 
 For scoped compaction the latest persistent profile supplies the requested values. Apply the resolved policy and model limits before passing `model`, `serviceTier` and `config.model_reasoning_effort` to [thread/resume](https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/schema/typescript/v2/ThreadResumeParams.ts).
 
-`codex_wait` and per-run `codex_status` return `context` and nullable `contextAdvisory`. The text surfaces `CONTEXT_WARNING` at 70% and `CONTEXT_CRITICAL` at 85%, using usage rounded to one decimal place and capped at 100%. Resumed `codex_start` also surfaces existing pressure. After compaction, resume the same Codex thread ID.
+### 3.9 Thread reuse, cache and handoff · 线程复用、缓存与交接
 
-面板在执行记录上方显示上下文用量。达到 70% 时显示“建议压缩”，达到 85% 时显示“即将占满 · 优先压缩”。侧栏和运行卡片同步标注高占用线程。宿主支持时，“提醒 Gemini”将提示写入下一轮模型上下文。“压缩上下文”通过 `app_compact_thread` 发起原生压缩，待当前轮次结束后可用。Gemini 也可调用 `codex_compact`，完成后用原 `thread_id` 续接。导出的 Markdown 包含每轮可用的上下文读数。
+**Thread reuse.** For the same task, keep the prompt prefix stable by passing the previous `run.threadId` as `resume_thread_id`. For a fresh `codex_start` with a nonempty effective prompt and `conversation_id`, search persistent bridge and external runs newest first in the same normalized workspace and conversation. Skip busy threads and those whose latest persistent turn did not complete successfully. Refresh the candidate’s rollout before checking health. A missing reading is acceptable. An available reading must be `normal` with no handoff recommendation.
+
+When eligible, the response adds one `Tip [THREAD_REUSE]` line and `structuredContent.reusableThread` with `threadId`, `runId`, `title`, nullable `usedPercent` and `status`. The requested fresh run always starts independently of the suggestion. Explicit resumes and monitor-only requests omit it.
+
+**线程复用。** 同一任务默认传入 `resume_thread_id` 续接。新任务提供 `conversation_id` 时，桥接服务按时间从新到旧查找同工作区、同对话的持久线程，并刷新候选线程的用量。只有空闲、最后一轮成功完成、无占用告警和交接建议的线程才会触发 `Tip [THREAD_REUSE]`。缺少用量时 `usedPercent` 为 `null`。建议仅供后续选择，新一轮仍按原请求启动。
+
+**Prompt cache.** The panel shows the latest turn’s `cached_input_tokens / input_tokens` rounded to a whole percent and capped at 100%. Both values must be safe integers, with positive input and nonnegative cached input. A valid zero displays as 0%. Missing or invalid counters leave the cache label hidden. The panel appends the compaction count when positive.
+
+**缓存命中率。** 面板将本轮缓存输入 token 数除以输入 token 总数，四舍五入为整数百分比，最高显示 100%。有效零值显示“缓存 0%”，计数缺失或无效时省略该项。窗口占用率单独计算，有压缩记录时显示累计次数。
+
+**Advisory priority.** `codex_wait`, per-run `codex_status` and completed `codex_compact` return `context` and nullable `contextAdvisory`. Resumed `codex_start` also surfaces the advisory in text. Round occupancy to one decimal place and cap it at 100%. Recompute `handoffRecommended` after reconciling the latest measurement with retained compaction history.
+
+| Condition in priority order | Signal | Next step |
+| --- | --- | --- |
+| ≥2 compactions and ≥70% used, or ≥65% with a known `afterCompactTokens` equal to `usedTokens` | `CONTEXT_HANDOFF_RECOMMENDED` | Summarize the work and start a fresh thread without `resume_thread_id`. |
+| ≥85% | `CONTEXT_CRITICAL` | Prioritize native compaction, then check the result. |
+| ≥70% | `CONTEXT_WARNING` | Compact before the next large follow-up. |
+| Otherwise | None | Resume the same thread for the same task. |
+
+**交接优先。** 已压缩至少两次且占用再次达到 70%，或刚压缩后的读数仍达到 65%，优先返回 `CONTEXT_HANDOFF_RECOMMENDED`。此时即使占用状态仍为 `normal`，面板也显示“建议交接换新”，侧栏和运行卡片标注“换新”。其他情况下，达到 70% 显示“建议压缩”，达到 85% 显示“即将占满 · 优先压缩”。待当前轮次结束后，可用 `app_compact_thread` 或 `codex_compact` 压缩并检查结果。
+
+The warning, critical and handoff states offer **复制交接** once the selected conversation has loaded. The Markdown draft includes the workspace, task, previous thread ID, available context, unique changed paths, recent turn titles and a final-answer excerpt. Hosts advertising `updateModelContext` can receive a reminder for a persistent thread. Copying alone never sends a message.
+
+出现上述提示时，可用 **复制交接** 获取 Markdown 草稿，核对已完成的修改、关键文件、约束、剩余工作和验证状态。交接或切换到无关任务时，用相关摘要开启新线程，省略 `resume_thread_id`。宿主支持时，可用 **提醒 Gemini** 或 **提醒交接换新** 将对应建议附加到下一轮模型上下文。
 
 ## 4. Verification & Acceptance Criteria
 

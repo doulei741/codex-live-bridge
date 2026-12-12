@@ -55,19 +55,30 @@ Gemini 调用 `codex_start` 时，`conversation_title` 描述当前讨论的主�
 - **复制指令** copies that turn’s prompt. **复制 resume** copies its resume command. **导出 Markdown** copies the entire loaded conversation, including commands, output and replies.
 - 宿主支持时，点击文件可在 Antigravity 中打开，**附加到对话** 可将本轮摘要传给下一次 Gemini 对话。外部或其他窗口拥有的任务会显示只读状态。
 
-## Context window and compaction · 上下文窗口与压缩
+## Reuse, compaction and handoff · 续接、压缩与交接
 
-Codex Live shows the latest token count against the thread’s effective context window. Hover over the meter for remaining tokens, source and compaction count. Native rollout or app-server measurements take precedence. When only turn usage is available, the bridge labels the estimate `(est.)`.
+For edits, tests and follow-up fixes on **one task**, reuse `run.threadId` as `resume_thread_id`. Keeping the prompt prefix stable helps Codex reuse cached input. If you start fresh in the same workspace and `conversation_id`, `Tip [THREAD_REUSE]` and `structuredContent.reusableThread` can point to a healthy idle thread. The new run proceeds as requested.
+
+**同一任务**的修改、测试和返工默认沿用原线程。将上一轮的 `run.threadId` 传给 `resume_thread_id`，保持提示词前缀稳定，有助于命中缓存。在同一工作区和 `conversation_id` 下另开线程时，`Tip [THREAD_REUSE]` 会提示可用的健康空闲线程。可从 `structuredContent.reusableThread.threadId` 取出 ID，当前新任务照常启动。
+
+Codex Live shows context occupancy, the latest turn’s cached share of input tokens and the number of compactions. For example, **缓存 96%** means 96% of that turn’s input came from cache. The meter uses native rollout or app-server measurements when available. Hover for remaining tokens and source. The bridge marks estimates with `(est.)` in text summaries.
+
+上下文栏分别显示窗口占用、本轮输入的缓存命中率和压缩次数。**缓存 96%** 表示本轮 96% 的输入 token 命中缓存。缺少有效计数时省略缓存比例。悬停可查看剩余 token 和数据来源。
 
 | Context used · 已用比例 | Gemini and Codex Live · 提醒与操作 |
 | --- | --- |
-| <70% | Normal · 正常，可继续使用同一线程。 |
-| ≥70% | `CONTEXT_WARNING` · 建议在下一次长任务前压缩。 |
-| ≥85% | `CONTEXT_CRITICAL` · 优先压缩，再续接当前线程。 |
+| <70% | Resume the same thread · 继续原线程。 |
+| ≥70% | `CONTEXT_WARNING` · Compact before the next large step · 建议压缩，再续接。 |
+| ≥85% | `CONTEXT_CRITICAL` · Prioritize compaction · 即将占满，优先压缩。 |
+| ≥70% after 2+ compactions, or ≥65% immediately after compaction | `CONTEXT_HANDOFF_RECOMMENDED` · Start fresh with a summary · 已压缩至少两次又达到 70%，或刚压缩完仍达到 65%，建议交接换新。 |
 
-Gemini sees the advisory in `codex_wait`, `codex_status` and resumed `codex_start` results. Call `codex_compact({"thread_id":"<threadId>"})` or pass a `run_id` that identifies the thread. After compaction completes, use that same thread ID in `resume_thread_id`. To start asynchronously, pass `wait_timeout_ms: 0` and call `codex_wait` on the returned bridge run ID.
+**Handoff takes priority.** When prompted to hand off or switching tasks, start a fresh thread with a concise summary and omit `resume_thread_id`. **复制交接** copies a Markdown draft with the workspace, prior thread ID, context, changed files, recent turns and an answer excerpt. Check the draft and add constraints, remaining work and verification results before pasting.
 
-在 Codex Live 中选中会话，点击 **压缩上下文** 即可通过面板专用工具 `app_compact_thread` 执行原生压缩。面板会新增一轮压缩记录，有统计时显示前后占用及释放的 token。运行中的线程须先结束当前轮次，已结束的外部 CLI 线程也可压缩。达到提醒阈值且宿主支持时，**提醒 Gemini** 可将占用比例、线程 ID 和压缩指令附加到下一次 Gemini 对话。
+**交接建议优先。** 出现「建议交接换新」或切换到无关任务时，点击 **复制交接** 获取 Markdown 草稿，核对已完成的修改和关键文件，补充约束、剩余工作和验证结果。用摘要开启新线程，省略 `resume_thread_id`。宿主支持时，**提醒交接换新** 可把交接要求附加到下一次 Gemini 对话。
+
+Gemini receives advisories in `codex_wait`, per-run `codex_status`, resumed `codex_start` and completed `codex_compact` results. To compact an idle thread, call `codex_compact({"thread_id":"<threadId>"})` or pass its `run_id`. For asynchronous compaction, pass `wait_timeout_ms: 0` and call `codex_wait` on the returned bridge run ID. Check the result before resuming.
+
+当前轮次结束后，点击 **压缩上下文** 可通过 `app_compact_thread` 执行原生压缩，已结束的外部 CLI 线程也可压缩。面板会新增一轮记录，有统计时显示前后占用及释放的 token。压缩后如无交接建议，可用原线程 ID 续接。宿主支持时，**提醒 Gemini** 可附加占用比例、线程 ID 和压缩指令。
 
 ## Model, reasoning effort and speed · 模型、思考强度与速度
 

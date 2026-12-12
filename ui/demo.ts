@@ -30,7 +30,7 @@ export function demoHistory() {
         { path: 'src/event-parser.js', kind: 'add' },
         { path: 'test/event-parser.test.js', kind: 'add' },
       ],
-      usage: { input_tokens: 43360, cached_input_tokens: 36864, output_tokens: 612, reasoning_output_tokens: 1200 },
+      usage: { input_tokens: 43360, cached_input_tokens: 41600, output_tokens: 612, reasoning_output_tokens: 1200 },
       context: computeContextTelemetry({ usedTokens: 110400, windowTokens: 258400, updatedAt: now }),
     },
     {
@@ -51,7 +51,7 @@ export function demoHistory() {
       eventCount: 11,
       commandCount: 1,
       filesChanged: [],
-      usage: { input_tokens: 28100, output_tokens: 420 },
+      usage: { input_tokens: 28100, cached_input_tokens: 20992, output_tokens: 420 },
     },
   ];
 
@@ -154,11 +154,20 @@ export function demoHistory() {
     prompt: '回放最近一次仿真，检查末端轨迹是否连续。', finalOutput: '轨迹连续，所有采样点均在设定的误差范围内。', commandCount: 0 };
   demoPages.set(robot.runId, { detail: robot, events: [{seq: 1, ts: robot.finishedAt!, kind: 'agent_message', data: {text: robot.finalOutput}}] });
   const followup: RunDetail = { ...robot, runId: 'sim-followup', resumedFromThreadId: robot.threadId,
+    usage: { input_tokens: 228640, cached_input_tokens: 219520, output_tokens: 360 },
     startedAt: now - 180000, finishedAt: now - 135000, durationMs: 45000, title: '核对采样误差',
     prompt: '继续核对回放数据，列出误差最大的采样区间。', finalOutput: '末段采样误差最大，仍在允许范围内。',
     context: computeContextTelemetry({ usedTokens: 229000, windowTokens: 258400, updatedAt: now - 135000 }) };
   demoPages.set(followup.runId, { detail: followup, events: [{ seq: 1, ts: followup.finishedAt!, kind: 'agent_message',
     data: { text: followup.finalOutput } }] });
+  const handoff: RunDetail = { ...previous, runId: 'history-sync', threadId: 'bridge-sync', conversationId: 'sync',
+    title: '验证跨窗口同步', conversationTitle: '跨窗口历史同步', mode: 'exec', sandbox: 'workspace-write',
+    prompt: '修复历史同步后，验证跨窗口读取。', finalOutput: '已修复增量读取并通过单元测试。还需在两个窗口验证。',
+    commandCount: 0, filesChanged: [{ path: 'src/run-store.js', kind: 'update' }],
+    usage: { input_tokens: 185600, cached_input_tokens: 178176, output_tokens: 448 },
+    context: computeContextTelemetry({ usedTokens: 186048, windowTokens: 258400, compactionCount: 2, updatedAt: previous.finishedAt }) };
+  demoPages.set(handoff.runId, { detail: handoff, events: [{ seq: 1, ts: handoff.finishedAt!, kind: 'agent_message',
+    data: { text: handoff.finalOutput } }] });
   for (const page of demoPages.values()) page.detail.eventCount = page.events.at(-1)?.seq || 0;
   const settings = demoSettings({ workspaceKey: settingsTarget({}, external).workspaceKey,
     conversationKey: settingsTarget({}, robot).conversationKey });
