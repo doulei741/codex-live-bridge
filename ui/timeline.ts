@@ -49,11 +49,15 @@ type Run = {
   activityPreview?: string; filesChanged: {path: string; kind: string}[]; finalOutput?: string; error?: string | null;
 };
 
+function isDialogue(event: TimelineEvent) {
+  return event.kind === 'agent_message' || event.kind === 'user_steer';
+}
+
 // Each turn has its own item-id namespace. Closed rails retain the normalized
 // events for search and export, without constructing command-output DOM trees.
 export class Timeline {
   readonly rail = element('section', 'step-rail');
-  readonly replies = element('div', 'reply-body');
+  readonly replies = element('div', 'reply-body replies');
   readonly toggle = button('', 'rail-toggle', () => {
     this.manualOpen = !this.isOpen;
     this.refreshVisibility();
@@ -137,7 +141,7 @@ export class Timeline {
     return row.search.includes(this.query);
   }
   private account(row: Row, delta: number) {
-    const keys = [...row.filters, row.event.kind === 'agent_message' ? 'reply' : 'activity'];
+    const keys = [...row.filters, isDialogue(row.event) ? 'reply' : 'activity'];
     if (row.event.kind === 'reasoning') keys.push('thought');
     for (const key of keys) this.counts.set(key, (this.counts.get(key) || 0) + delta);
   }
@@ -217,7 +221,7 @@ export class Timeline {
   }
 
   private draw(row: Row, changed: boolean) {
-    const reply = row.event.kind === 'agent_message';
+    const reply = isDialogue(row.event);
     if (!reply && !this.isOpen) {
       row.node?.remove();
       row.node = undefined;
@@ -240,6 +244,16 @@ export class Timeline {
     }
     if (!changed && !fresh) return;
     const data = event.data;
+    if (event.kind === 'user_steer') {
+      const date = new Date(event.ts);
+      const time = element('time', 'turn-time', date.toLocaleTimeString());
+      time.dateTime = date.toISOString();
+      const header = element('header', 'prompt-header');
+      header.append(element('strong', 'sender sender-user', '用户实时插话 → GPT'), time);
+      row.node!.className = 'steer-bubble';
+      row.node!.replaceChildren(header, element('div', 'steer-text', data.text));
+      return;
+    }
     if (reply) {
       row.node!.className = 'step-message markdown';
       row.node!.innerHTML = renderMarkdown(data.text);

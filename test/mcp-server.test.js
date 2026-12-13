@@ -202,6 +202,175 @@ function compactFixture(t) {
   return { store, dir, home };
 }
 
+function composerFixture(t) {
+  const { store, dir } = compactFixture(t);
+  const previous = process.env.CODEX_BRIDGE_TRANSPORT;
+  process.env.CODEX_BRIDGE_TRANSPORT = 'app-server';
+  process.env.CODEX_CLI_PATH = path.join(__dirname, 'helpers', 'run-app-server.cjs');
+  t.after(async () => {
+    for (const run of store.listRuns()) {
+      if (run.status === 'running' && !run.externalReadOnly) await call(store, 'codex_kill', { run_id: run.runId });
+    }
+    if (previous === undefined) delete process.env.CODEX_BRIDGE_TRANSPORT;
+    else process.env.CODEX_BRIDGE_TRANSPORT = previous;
+  });
+  const invoke = async (name, args) => (await call(store, name, args)).structuredContent;
+  async function waitForSteer(runId) {
+    const start = Date.now();
+    let run = store.getRun(runId);
+    while (!run.canSteer && run.status === 'running' && Date.now() - start < 5000) {
+      await store.waitForChange(runId, run.eventCount, 100);
+      run = store.getRun(runId);
+    }
+    assert.equal(run.canSteer, true, run.error || run.stderr);
+    return run;
+  }
+  return { store, invoke, cwd: dir, waitForSteer };
+}
+
+test('composer tools are app-only, validate arguments and refuse running external and peer turns', async t => {
+  const { store, dir } = compactFixture(t);
+  const { tools } = await dispatch(store, 'tools/list', {});
+  for (const name of ['app_send_message', 'app_cancel_queued']) {
+    const tool = tools.find(entry => entry.name === name);
+    assert.deepEqual(tool._meta.ui.visibility, ['app']);
+    assert.equal(tool.inputSchema.additionalProperties, false);
+    await assert.rejects(call(store, name, {}), { code: -32602 });
+  }
+  for (const args of [{ prompt: '  ' }, { prompt: 'x', delivery: 'other' }, { prompt: 'x', invalid: 1 },
+    { prompt: 'x', run_id: 'missing' }]) {
+    await assert.rejects(call(store, 'app_send_message', args), { code: -32602 });
+  }
+  const peer = new RunStore({ dataDir: store.dataDir });
+  t.after(() => peer.close());
+  const owner = peer.createRun({ cwd: dir, resumedFromThreadId: 'busy' });
+  peer.setRunSteerable(owner.runId, true);
+  store.upsertExternal({ runId: 'ext-cli', threadId: 'cli', cwd: dir, status: 'running',
+    startedAt: Date.now(), eventCount: 0, filesChanged: [] }, []);
+  for (const target of [{ run_id: 'ext-cli' }, { thread_id: 'busy' }, { run_id: owner.runId }]) {
+    const result = await call(store, 'app_send_message', { ...target, prompt: 'skip', delivery: 'queue' });
+    assert.ok(result.isError);
+    assert.deepEqual(result.structuredContent, { action: 'blocked', reason: 'EXTERNAL_RUNNING' });
+  }
+  assert.equal(store.listRuns().length, 2);
+});
+
+test('composer starts and resumes user turns with current scoped settings and aligns the next Gemini dispatch', async t => {
+  const { store, cwd, invoke } = composerFixture(t);
+  const fresh = await invoke('app_send_message', { workspace_key: cwd, conversation_id: 'topic',
+    conversation_title: 'Test topic', prompt: '  first message  ', sandbox: 'read-only' });
+  assert.equal(fresh.action, 'started');
+  assert.equal(fresh.run.trigger, 'user');
+  assert.equal(fresh.run.prompt, 'first message');
+  const original = (await invoke('codex_wait', { run_id: fresh.activeRunId, wait_timeout_ms: 5000 })).run;
+  assert.equal(original.status, 'completed');
+  await invoke('app_update_settings', { scope: 'global', model: 'gpt-6.3-astra' });
+  await invoke('app_update_settings', { scope: 'workspace', cwd, service_tier: 'fast' });
+  await invoke('app_update_settings', { run_id: original.runId, scope: 'conversation', reasoning_effort: 'high' });
+  const resumed = await invoke('app_send_message', { run_id: original.runId, prompt: 'check again' });
+  assert.equal(resumed.run.resumedFromThreadId, original.threadId);
+  assert.equal(resumed.run.conversationTitle, 'Test topic');
+  assert.equal(resumed.run.conversationId, 'topic');
+  assert.equal(resumed.run.sandbox, 'read-only');
+  assert.equal(resumed.run.trigger, 'user');
+  assert.deepEqual([resumed.run.model, resumed.run.serviceTier, resumed.run.reasoningEffort], ['gpt-6.3-astra', 'priority', 'high']);
+  assert.equal(resumed.run.configSource.settingsScope, 'conversation');
+  assert.equal((await store.waitForRun(resumed.activeRunId, 5000)).run.status, 'completed');
+  assert.equal(store.findRecentUserTurns({ cwd, conversationId: 'unrelated' }).length, 0);
+  assert.equal(store.findRecentUserTurns({ cwd, conversationId: 'topic' }).length, 2);
+  const dispatch = await call(store, 'codex_start', { prompt: 'verify', resume_thread_id: original.threadId });
+  assert.match(dispatch.content[0].text, /Note \[USER_TURNS\].*2 direct turn.*"check again".*authoritative/);
+  assert.deepEqual(dispatch.structuredContent.recentUserTurns.map(turn => turn.runId), [resumed.activeRunId, original.runId]);
+  assert.deepEqual(store.findRecentUserTurns({ threadId: original.threadId }), []);
+  assert.equal((await store.waitForRun(dispatch.structuredContent.activeRunId, 5000)).run.status, 'completed');
+});
+
+test('composer steering reaches the live app-server once and surfaces in Gemini checkpoints, status and final output', async t => {
+  const { store, invoke, cwd, waitForSteer } = composerFixture(t);
+  const { activeRunId: run_id } = await invoke('codex_start', { cwd, prompt: 'HOLD running' });
+  const { threadId } = await waitForSteer(run_id);
+  const prompt = 'use native libraries';
+  const result = await invoke('app_send_message', { thread_id: threadId, prompt });
+  assert.deepEqual(result, { action: 'steered', activeRunId: run_id, threadId, delivery: 'steered' });
+  for (const name of ['codex_status', 'codex_wait']) {
+    const checkpoint = await call(store, name, name === 'codex_wait' ? { run_id, wait_timeout_ms: 0 } : { run_id });
+    assert.match(checkpoint.content[0].text, /User mid-turn guidance \(1\):\n- use native libraries/);
+    assert.equal(checkpoint.structuredContent.steeredMessages[0].text, prompt);
+  }
+  await assert.rejects(invoke('app_send_message', { run_id, prompt: 'reject', delivery: 'steer' }),
+    { code: -32602, message: 'mock steer rejected' });
+  assert.deepEqual(store.listQueued(threadId), []);
+  await invoke('app_send_message', { run_id, prompt: 'finish', delivery: 'steer' });
+  const waited = await call(store, 'codex_wait', { run_id, wait_timeout_ms: 5000 });
+  assert.equal(waited.structuredContent.run.status, 'completed');
+  assert.match(waited.content[0].text, /User mid-turn guidance \(2\):\n- use native libraries\n- finish/);
+  assert.deepEqual(store.getEvents(run_id).events.filter(e => e.kind === 'user_steer').map(e => e.data.text), [prompt, 'finish']);
+});
+
+test('composer drains FIFO after completion including pre-ID queue, cancellation and auto fallback on rejection', async t => {
+  const { store, invoke, cwd, waitForSteer } = composerFixture(t);
+  const { activeRunId: run_id } = await invoke('codex_start', { cwd, prompt: 'HOLD build', conversation_id: 'topic' });
+  const send = (prompt, delivery) => invoke('app_send_message', { run_id, prompt, delivery });
+  const early = await send('HOLD next', 'queue');
+  assert.equal(early.queuedItem.queueKey, 'run:' + run_id);
+  const { threadId } = await waitForSteer(run_id);
+  const cancel = await send('remove', 'queue');
+  assert.equal((await send('reject', 'auto')).action, 'queued');
+  const queue = async () => (await invoke('app_get_state', { selected_run_id: run_id })).queuedMessages;
+  assert.deepEqual((await queue()).map(item => item.prompt), ['HOLD next', 'remove', 'reject']);
+  const queue_id = cancel.queuedItem.id;
+  assert.deepEqual(await invoke('app_cancel_queued', { queue_id }), { cancelled: true, queueId: queue_id });
+  assert.equal((await invoke('app_cancel_queued', { queue_id })).cancelled, false);
+  await invoke('app_update_settings', { scope: 'conversation', run_id, reasoning_effort: 'high' });
+  await send('finish', 'steer');
+  await store.waitForRun(run_id, 5000);
+  const next = store.findActiveRunForThread(threadId);
+  assert.equal(next.trigger, 'user');
+  assert.equal(next.prompt, 'HOLD next');
+  assert.equal(next.reasoningEffort, 'high');
+  assert.equal(next.resumedFromThreadId, threadId);
+  assert.deepEqual((await queue()).map(item => item.prompt), ['reject']);
+  await waitForSteer(next.runId);
+  await send('finish', 'steer');
+  await store.waitForRun(next.runId, 5000);
+  const last = store.findLatestRunByThread(threadId);
+  assert.equal(last.prompt, 'reject');
+  assert.equal(last.trigger, 'user');
+  assert.equal((await store.waitForRun(last.runId, 5000)).run.threadId, threadId);
+  assert.deepEqual(await queue(), []);
+  assert.equal(store.listRuns().length, 3);
+});
+
+test('composer queues automatically under exec and follows the thread ID returned by the CLI on resume', async t => {
+  const { store, dir: cwd } = compactFixture(t);
+  process.env.CODEX_CLI_PATH = createFakeCodexFixture(cwd);
+  const { activeRunId } = (await call(store, 'codex_start', { cwd, resume_thread_id: 'old-id', prompt: 'build' })).structuredContent;
+  const msg = await call(store, 'app_send_message', { thread_id: 'old-id', prompt: 'verify' });
+  assert.equal(msg.structuredContent.action, 'queued');
+  const { run } = await store.waitForRun(activeRunId, 5000);
+  assert.equal(run.threadId, 'thr-test-001');
+  const next = store.findLatestRunByThread(run.threadId);
+  assert.equal(next.resumedFromThreadId, run.threadId);
+  assert.equal(next.trigger, 'user');
+  assert.equal(next.prompt, 'verify');
+  assert.equal((await store.waitForRun(next.runId, 5000)).run.status, 'completed');
+  assert.deepEqual(store.listQueued('old-id'), []);
+});
+
+test('composer leaves pending messages visible and cancellable after failure, stop or timeout', async t => {
+  const { store, dir } = compactFixture(t);
+  for (const status of ['failed', 'killed', 'timed_out']) {
+    const { runId } = store.createRun({ threadId: status, cwd: dir });
+    const result = await call(store, 'app_send_message', { run_id: runId, prompt: 'must wait' });
+    assert.equal(result.structuredContent.action, 'queued');
+    store.finishRun(runId, { status });
+    const { queuedMessages } = (await call(store, 'app_get_state', { selected_run_id: runId })).structuredContent;
+    assert.equal(queuedMessages[0].prompt, 'must wait');
+    assert.equal(store.findActiveRunForThread(status), null);
+    assert.ok(store.cancelQueued(queuedMessages[0].id));
+  }
+});
+
 function rolloutFile(home, threadId) {
   const date = new Date();
   const day = path.join(home, 'sessions', String(date.getFullYear()), String(date.getMonth() + 1).padStart(2, '0'),

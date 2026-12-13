@@ -21,6 +21,96 @@ async function verifyWidth(page, width) {
 }
 
 for (const theme of ['light', 'dark']) {
+  test(`composer steers, queues, and resumes the selected demo thread at every width in ${theme} mode`, async t => {
+    const page = await browser.newPage();
+    page.setDefaultTimeout(5000);
+    t.after(() => page.close());
+    const demo = pathToFileURL(path.join(__dirname, '../dist/ui.html'));
+    demo.search = 'demo=1&theme=' + theme;
+    const input = page.locator('#composer-input');
+    const send = page.locator('#btn-send');
+    const hint = page.locator('#composer-hint');
+    const delivery = page.locator('#composer-delivery');
+    const queue = page.locator('#composer-queue');
+    const live = page.locator('[data-run-id="run-live-1"].dialogue-turn');
+    for (const width of [360, 520, 780, 1024]) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.goto(demo.href);
+      await delivery.waitFor();
+      assert.ok(await input.isEnabled() && await send.isDisabled());
+      assert.equal(await hint.innerText(), '运行中');
+      assert.equal(await send.innerText(), '实时发送');
+      assert.equal(await delivery.locator('[data-delivery=steer]').getAttribute('aria-pressed'), 'true');
+      assert.ok(await send.evaluate(el => el.getBoundingClientRect().bottom <= innerHeight));
+      const initialHeight = await input.evaluate(el => el.offsetHeight);
+      await input.pressSequentially('/jk');
+      await input.press('Shift+Enter');
+      await page.keyboard.insertText('检查 <script> 和 ' + 'a'.repeat(190));
+      assert.match(await input.inputValue(), /^\/jk\n检查/);
+      assert.ok(await page.locator('#search-input').isHidden());
+      await page.waitForFunction(h => document.querySelector('#composer-input').offsetHeight > h, initialHeight);
+      assert.ok(await input.evaluate(el => el.offsetHeight <= 120));
+      await verifyWidth(page, width);
+      await input.press('Enter');
+      const bubble = live.locator('.steer-bubble');
+      await bubble.waitFor();
+      assert.equal(await bubble.locator('strong').innerText(), '用户实时插话 → GPT');
+      assert.ok(await bubble.locator('time').getAttribute('datetime'));
+      assert.match(await bubble.innerText(), /检查 <script>/);
+      assert.equal(await bubble.locator('script').count(), 0);
+      assert.ok(await live.locator('.steer-bubble ~ .step-message').isVisible());
+      assert.equal(await input.inputValue(), '');
+      await page.waitForFunction(h => document.querySelector('#composer-input').offsetHeight === h, initialHeight);
+      await live.locator('.rail-toggle').click();
+      assert.ok(await bubble.isVisible());
+      await page.locator('[data-filter=message]').click();
+      assert.ok(await bubble.isVisible());
+      await page.locator('[data-filter=all]').click();
+
+      await delivery.locator('[data-delivery=queue]').click();
+      assert.equal(await send.innerText(), '加入队列');
+      await input.fill('稍后验证 ' + 'b'.repeat(180));
+      await send.click();
+      await queue.waitFor();
+      assert.match(await queue.innerText(), /排队中.*稍后验证/s);
+      assert.equal(await bubble.count(), 1);
+      await verifyWidth(page, width);
+      await page.locator('.active-run').filter({ hasText: 'roadshow-ppt' }).click();
+      assert.ok(await input.isDisabled() && await send.isDisabled());
+      assert.equal(await input.getAttribute('placeholder'), '外部 CLI 或其他窗口执行中，完成后可继续输入');
+      assert.ok(await delivery.isHidden() && await queue.isHidden());
+      await verifyWidth(page, width);
+      await page.locator('.active-run').filter({ hasText: 'codex-bridge' }).click();
+      await queue.locator('button').filter({ hasText: '取消' }).click();
+      await queue.waitFor({ state: 'hidden' });
+
+      await delivery.locator('[data-delivery=queue]').click();
+      await input.fill('保留到手动发送');
+      await input.press('Enter');
+      await page.locator('#btn-kill').click();
+      await queue.locator('button').filter({ hasText: '取回' }).click();
+      assert.equal(await input.inputValue(), '保留到手动发送');
+      assert.ok(await queue.isHidden());
+      await verifyWidth(page, width);
+
+      if (width < 780) await page.locator('#run-select').selectOption('sim-followup');
+      else await page.locator('.sidebar-item').filter({ hasText: '检查轨迹回放' }).click();
+      assert.ok(await delivery.isHidden());
+      assert.equal(await hint.innerText(), '续接当前会话 · gpt-6.2-sol');
+      assert.equal(await send.innerText(), '发送');
+      await input.fill('继续复核轨迹');
+      await input.press('Enter');
+      const turns = page.locator('.dialogue-turn');
+      await turns.last().locator('.sender-user').waitFor();
+      assert.equal(await turns.count(), 3);
+      assert.equal(await turns.last().locator('.prompt-header .sender').innerText(), '用户 → GPT');
+      assert.equal(await turns.last().locator('.prompt-body').innerText(), '继续复核轨迹');
+      assert.equal(await page.locator('#btn-resume').getAttribute('title'), 'codex resume sim-trajectory');
+      assert.equal(await input.inputValue(), '');
+      await verifyWidth(page, width);
+    }
+  });
+
   test(`scoped dispatch follows selection, inheritance and reset at every width in ${theme} mode`, async t => {
     const page = await browser.newPage();
     page.setDefaultTimeout(5000);
@@ -189,6 +279,63 @@ for (const theme of ['light', 'dark']) {
     }
   });
 }
+
+test('composer queues via the host on a non-steerable run and preserves the draft on legacy errors', async t => {
+  const { page, panel, live } = await openMonitor(t, browser);
+  const input = panel.locator('#composer-input');
+  const queue = panel.locator('#composer-queue');
+  assert.equal(await panel.locator('#composer-hint').innerText(), '当前轮次结束后自动发送');
+  assert.ok(await panel.locator('#composer-delivery').isHidden());
+  assert.equal(await panel.locator('#btn-send').innerText(), '加入队列');
+  await input.fill('先检查日志');
+  await input.dispatchEvent('keydown', { key: 'Enter', isComposing: true });
+  assert.equal(await input.inputValue(), '先检查日志');
+  await input.press('Enter');
+  await queue.filter({ hasText: '先检查日志' }).waitFor();
+  const args = await page.evaluate(() => window.requests.filter(r => r.params?.name === 'app_send_message').map(r => r.params.arguments));
+  assert.equal(args.length, 1);
+  assert.equal(args[0].run_id, live.runId);
+  assert.equal(args[0].delivery, 'queue');
+  await queue.locator('button').filter({ hasText: '取消' }).click();
+  await queue.waitFor({ state: 'hidden' });
+  assert.ok(await page.evaluate(() => window.requests.some(r => r.params?.name === 'app_cancel_queued' && r.params.arguments.queue_id)));
+  await page.evaluate(() => {
+    const call = window.fixtureTool;
+    window.fixtureTool = params => params.name === 'app_send_message'
+      ? { isError: true, content: [{ type: 'text', text: 'Unknown tool: app_send_message' }] } : call(params);
+  });
+  await input.fill('保留草稿');
+  await input.press('Enter');
+  await panel.locator('#composer-status').filter({ hasText: '后台插件尚未重连，重连 Codex Live Bridge 后即可使用底部输入栏' }).waitFor();
+  assert.equal(await input.inputValue(), '保留草稿');
+});
+
+test('empty composer opens the newly started user turn even with another live run in the next snapshot', async t => {
+  const { page, panel, store, nextPoll, deliver } = await openMonitor(t, browser);
+  const poll = await nextPoll();
+  await page.evaluate(() => {
+    const call = window.fixtureTool;
+    window.fixtureTool = params => params.name === 'app_send_message'
+      ? new Promise(resolve => {
+        window.startUserTurn = run => resolve({ content: [], structuredContent: { action: 'started', activeRunId: run.runId, run } });
+      }) : call(params);
+  });
+  await deliver(poll, { content: [], structuredContent: { runs: [], selectedRun: null, events: [], nextSeq: 0 } });
+  await panel.locator('#composer-hint').filter({ hasText: '新建对话 ·' }).waitFor();
+  const input = panel.locator('#composer-input');
+  await input.fill('Review my branch');
+  await input.press('Enter');
+  await page.waitForFunction(() => !!window.startUserTurn);
+  const args = await page.evaluate(() => window.requests.find(r => r.params?.name === 'app_send_message').params.arguments);
+  assert.equal(args.run_id, undefined);
+  assert.equal(args.prompt, 'Review my branch');
+  const run = store.createRun({ cwd: '/work/review', title: 'Direct review', prompt: args.prompt, trigger: 'user' });
+  await page.evaluate(run => window.startUserTurn(run), run);
+  await panel.locator('.prompt-body').filter({ hasText: args.prompt }).waitFor();
+  assert.equal(await panel.locator('#run-title').innerText(), run.title);
+  assert.equal(await panel.locator('.prompt-header .sender').innerText(), '用户 → GPT');
+  assert.equal(await input.inputValue(), '');
+});
 
 test('legacy settings keep global controls usable until the MCP server reconnects', async t => {
   const { page, panel, nextPoll, deliver } = await openMonitor(t, browser, {}, { multi: true, initiallyHidden: true });

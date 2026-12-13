@@ -69,7 +69,7 @@ const policies = {
 const names = { global: '全局', workspace: '工作区', conversation: '对话' };
 const previewNames = { global: '全局默认', workspace: '此工作区', conversation: '此对话' };
 
-export function setupSettings(request: Request, onOverrides: (keys: Overrides['overrideKeys']) => void) {
+export function setupSettings(request: Request, onSummary: (keys: Overrides['overrideKeys'], model: string) => void) {
   const trigger = document.querySelector<HTMLButtonElement>('#settings-trigger')!;
   const badge = trigger.querySelector<HTMLElement>('.trigger-scope')!;
   const triggerModel = trigger.querySelector<HTMLElement>('.trigger-model')!;
@@ -123,7 +123,7 @@ export function setupSettings(request: Request, onOverrides: (keys: Overrides['o
     trigger.title = '派发设置：' + badge.textContent + ' · ' + triggerModel.textContent + triggerOptions.textContent
       + '（' + policies[next.policyMode][0] + '）';
     trigger.setAttribute('aria-label', trigger.title);
-    onOverrides(next.overrideKeys || { workspaces: [], conversations: [] });
+    onSummary(next.overrideKeys || { workspaces: [], conversations: [] }, next.effectiveModel);
   }
 
   function render() {

@@ -2,10 +2,10 @@
 
 ## 1. Goal & Scope
 
-Codex Bridge connects Antigravity conversations to local `codex exec --json` processes. The auxiliary pane and global view share one offline MCP App. The runtime targets Node.js 20+ on Windows, macOS and Linux.
+Codex Bridge connects Antigravity conversations to local `codex app-server` or `codex exec --json` processes. The auxiliary pane and global view share one offline MCP App. The runtime targets Node.js 20+ on Windows, macOS and Linux.
 
 When Gemini delegates work to Codex:
-1. Gemini calls `codex_start` to spawn a fresh or resumed Codex exec process asynchronously. The tool returns the new bridge run ID in `structuredContent.activeRunId` and in the model-facing text.
+1. Gemini calls `codex_start` to start a fresh or resumed Codex turn asynchronously. The tool returns the new bridge run ID in `structuredContent.activeRunId` and in the model-facing text.
 2. Because `codex_start` finishes immediately and binds to `ui://codex-bridge/monitor.html` (`aux_pane`), Antigravity automatically opens/updates the **"Codex Live"** side pane.
 3. The side pane reads `app_get_state` immediately on selection and drains available pages. During a live run a pending 2 s request wakes on a new event or lifecycle change. The monitor shows prompt, messages, commands, outputs, file changes, token usage, elapsed time and thread ID. It supports stopping a run.
 4. Gemini immediately calls `codex_wait({ run_id })` to wait for completion and receive the structured final result for independent verification.
@@ -23,6 +23,7 @@ Paths below are relative to the plugin checkout.
 - **CommonJS runtime and tests**:
   - `src/event-parser.js`
   - `src/codex-runner.js`
+  - `src/app-server-turn.js` manages a steerable stdio turn.
   - `src/external-session-watcher.js` tails persisted CLI sessions.
   - `src/settings-store.js` loads shared policy and the model catalog. Both stores use `src/atomic-json.js` for atomic publication.
   - `src/workspace-key.js`, `src/settings-scopes.js` and `src/settings-view.js` share identity, inheritance and preview data between the server and standalone monitor.
@@ -63,8 +64,7 @@ Paths below are relative to the plugin checkout.
 | macOS | `/Applications/Codex.app/Contents/Resources/codex`, the same bundle under `~/Applications`, `/opt/homebrew/bin/codex`, `/usr/local/bin/codex`, `~/.local/bin/codex`, then `codex`. |
 | Ubuntu / Linux | `/usr/lib/chatgpt/resources/codex`, `/usr/local/bin/codex`, `/usr/bin/codex`, `~/.local/bin/codex`, `~/.npm-global/bin/codex`, then `codex`. |
 
-- Prompt MUST be piped via `stdin` (`-` flag) so non-TTY invocations never hang.
-- Always pass `--json` and `--skip-git-repo-check` (unless `skipGitRepoCheck === false`).
+- Both transports send prompts via stdin. The exec fallback uses `-`, `--json` and `--skip-git-repo-check` (unless `skipGitRepoCheck === false`).
 - `ephemeral` defaults to `false` so Codex persists the session and `codex resume <thread_id>` works.
 - Timeout defaults to `600000` ms (clamped `5000..1800000`).
 
@@ -97,6 +97,7 @@ interface NormalizedEvent {
     | 'run_started'
     | 'thread_started'
     | 'turn_started'
+    | 'user_steer'
     | 'agent_message'
     | 'reasoning'
     | 'command'
@@ -163,6 +164,9 @@ interface RunSummary {
   conversationId?: string | null;
   conversationTitle?: string | null;
   mode: 'exec' | 'review' | 'compact';
+  trigger: 'gemini' | 'user' | 'manual';
+  canSteer: boolean;
+  steeredMessages: Array<{ text: string, ts: number }>;
   model: string;
   reasoningEffort: 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra';
   serviceTier: 'default' | 'priority' | 'ultrafast' | '';
@@ -227,6 +231,10 @@ Requirements:
 
 ### 3.4 Codex Runner (`src/codex-runner.js`)
 
+- Transport selection follows the explicit runner option, then `CODEX_BRIDGE_TRANSPORT` (`exec` or `app-server`), then executable type. JavaScript overrides default to exec. Native binaries default to `app-server --listen stdio://`.
+- On Codex CLI 0.177.3 the client sends `initialize` → `initialized` → `thread/start` or `thread/resume` → `turn/start`. Accept responses and notifications without a `jsonrpc` field. Set approval policy to `never`, reject interactive requests with `-32601` and pass the resolved sandbox, working directory, model, speed and effort. Native deltas for messages, commands and reasoning share a 150 ms flush timer and a 65,536-character limit per item. The completed item supplies the authoritative text. Map token totals to usage and the last sample to context.
+- `canSteerRun` requires a locally owned active turn ID. `steerRun` sends `turn/steer` with that ID as `expectedTurnId` and a unique `clientUserMessageId`. Record one `user_steer` event per acknowledgement, ignoring prompt echoes. Expire the request after 10 s. Stop sends `turn/interrupt` before closing stdin. A failed handshake or unexpected exit fails the turn without replaying its prompt.
+- 原生程序默认通过 `codex app-server` 的标准输入输出通信，JavaScript 启动器默认走 `exec`，可用 `CODEX_BRIDGE_TRANSPORT` 覆盖。仅持有活动轮次的进程可通过 `turn/steer` 插话。确认后记录一次用户指令，超时或拒绝时显式插话会报错，自动模式可转入排队。停止时先发送 `turn/interrupt`。
 - `startCodexRun` and `startCodexCompact` forward optional `fieldScopes` to `resolveExecutionConfig`. When a field comes from `plugin_enforce`, `plugin_cap` or `plugin_default`, record the field's scope in `configSource`. The most specific applied scope, including the policy that governed the choice, becomes `settingsScope`. Explicit requests and capability adjustments remain visible.
 - The runner also exports `resolveCodexBinary()`, `readLocalCodexConfig()`, `clampReasoningEffort(effort, fallback)`, `isValidResumeThreadId()` and `killRun(runId)`.
 - For follow-up work, pass the prior `threadId` as `resume_thread_id`. Each invocation creates its own bridge run, tracks `resumedFromThreadId`, and passes the prompt on stdin. A missing or expired Codex session surfaces as a failed run. Use persistent sessions for work that needs a follow-up.
@@ -259,6 +267,18 @@ Stdio JSON-RPC 2.0 MCP server supporting:
   10. `app_compact_thread` is app-only, accepts the same target IDs, starts compaction asynchronously and returns the immediate result above. Either tool rejects a missing or invalid target with RPC error `-32602`. A running turn, including a live external CLI turn or compaction, returns a tool error with `isError: true` and `structuredContent: { run: null, errorCode: 'THREAD_BUSY' }`. A finished external thread can be compacted.
 - For a resumed start or compaction, use the latest persistent thread's working directory and conversation ID when the caller omits them. A new dispatch without a working directory uses the server's current directory. Apply the current settings to that target. Start and wait headers report actual model, effort and `speed=<tier>`. When a child policy or value applies, policy feedback names the workspace or conversation scope. Global feedback retains its original wording.
 - Size safety: `structuredContent` returned from `codex_start` MUST stay compact (< 256 KiB, well under Antigravity's 1 MiB trajectory cap).
+
+#### Bottom composer · 底部输入栏
+
+Both tools below use app-only visibility and reject unknown arguments.
+
+- `app_send_message` requires a nonblank `prompt`. Optional fields are `delivery` (`auto`, `steer`, `queue`), `run_id`, `thread_id`, `cwd`, `workspace_key`, `conversation_id`, `conversation_title` and `sandbox`. Resolve the active turn by thread even when the selected run is older. An external or peer-owned active turn returns `EXTERNAL_RUNNING`. Idle sends start a user turn, resuming persistent history when available. The default `auto` steers when possible and queues otherwise. Results identify `activeRunId`, `threadId` and action `started`, `steered` or `queued`.
+- `app_cancel_queued({queue_id})` returns `{ cancelled, queueId }`. The selected thread's `queuedMessages` appear in `app_get_state`. One server holds at most ten pending messages per thread in memory, using the run ID until the thread ID arrives. Only an owned successful completion advances the FIFO. Each follow-up resolves the current scoped settings at dispatch. Failed, stopped or timed-out runs keep pending messages visible. A server restart discards pending messages.
+- Older snapshots default to `canSteer: false`, empty guidance and a Gemini trigger for exec/review or manual for compaction. The latest 20 acknowledged instructions retain up to 2,000 characters each in `steeredMessages`. Per-run `codex_status` and `codex_wait` include that field and a `User mid-turn guidance` block. A matching `codex_start` reports direct turns since the most recent Gemini dispatch via `recentUserTurns` and `Note [USER_TURNS]`. Match by thread ID or by workspace plus host conversation ID.
+
+底部输入栏通过 `app_send_message` 新建或续接对话，也可实时插话或排队。Enter 发送，Shift+Enter 换行，输入法组字期间不提交。外部 CLI 和其他窗口的活动任务仅可查看。旧服务返回 `Unknown tool` 时保留草稿并提示重连。实时插话在对话筛选和 Markdown 导出中可见。
+
+`app_get_state` 返回当前线程的 `queuedMessages`，`app_cancel_queued` 按 ID 取消。每个线程最多排队 10 条，重启后清空。本进程的任务成功结束后才依次派发，并重新读取全局、工作区和对话配置。失败、中止或超时会保留待发指令。Gemini 可在等待和状态结果中查看实时插话，下次派发时会收到上次派发以来用户直接发送的轮次摘要。
 
 #### Settings requests and responses
 
@@ -293,6 +313,8 @@ Both tools return `localConfig` and `availableModels` alongside the following fi
 - Only offer `updateModelContext` when advertised. It attaches a concise summary of the selected run for the next conversation turn. File viewing uses the SDK request mechanism with the Antigravity `toggle-aux-pane` method, `fileView`, a file URI and a validated result. The server relays the client's negotiated `com.google.antigravity/ui` aux-pane entrypoint in `hostSupportsAuxPane`; the view also checks its host capabilities. Other hosts can still read the changed paths. [Antigravity MCP Apps](https://antigravity.google/docs/mcp-apps/)
 
 ### 3.7 Implementation choices
+
+- Reuse the maintained Apache-2.0 [Codex app-server protocol](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md), its [turn types](https://github.com/openai/codex/blob/main/codex-rs/app-server-protocol/src/protocol/v2/turn.rs) and [native steering semantics](https://github.com/openai/codex/blob/main/codex-rs/tui/src/app_server_session.rs). The Rust TUI targets a terminal. The embedded composer uses the existing MCP Apps client, and the CommonJS runner communicates directly with the installed binary across platforms. The build exposes the pinned SDK's Zod helpers as static imports so esbuild can omit unused modules without dropping protocol validation.
 
 - Reuse the bridge’s workspace normalizer, write lock and atomic JSON snapshots. The MIT-licensed CommonJS [nconf provider](https://github.com/indexzero/nconf/blob/master/lib/nconf/provider.js) supports [layered stores](https://github.com/indexzero/nconf/blob/master/README.md). Its default colon-separated names conflict with literal Windows and conversation keys, and its [runtime dependencies](https://github.com/indexzero/nconf/blob/master/package.json) include `ini` and `yargs`. Reviewed [1.0.0-beta.2, April 2025](https://github.com/indexzero/nconf/releases).
 

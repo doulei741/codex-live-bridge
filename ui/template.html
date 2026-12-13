@@ -118,7 +118,7 @@
             <div class="empty-icon" aria-hidden="true">&gt;_</div>
             <h2 class="empty-heading">等待第一轮对话</h2>
             <p class="empty-desc">
-              在 Antigravity 对话中请 Gemini 调用 <code>codex_start</code>。每一轮指令、执行过程和 GPT 回复都会出现在这里。
+              在下方输入指令，或请 Gemini 调用 <code>codex_start</code>。每一轮指令、执行过程和 GPT 回复都会出现在这里。
             </p>
           </div>
           <div id="timeline" class="timeline"></div>
@@ -130,6 +130,25 @@
           <button id="btn-jump-live" class="micro-btn" type="button">回到底部 ↓</button>
         </div>
 
+        <section id="composer" class="composer" aria-label="向 GPT 发送指令">
+          <div id="composer-queue" class="composer-queue" hidden></div>
+          <form id="composer-form" class="composer-box">
+            <textarea id="composer-input" class="composer-input" rows="1" placeholder="输入提示词直接发送给 GPT…" aria-label="发送给 GPT 的指令" aria-describedby="composer-hint" disabled></textarea>
+            <div class="composer-footer">
+              <div class="composer-meta">
+                <span id="composer-hint" class="composer-hint"></span>
+                <div id="composer-delivery" class="composer-delivery" role="group" aria-label="发送方式" hidden>
+                  <button type="button" class="delivery-pill" data-delivery="steer" aria-pressed="true">实时插话</button>
+                  <button type="button" class="delivery-pill" data-delivery="queue" aria-pressed="false">本轮后排队</button>
+                </div>
+              </div>
+              <div class="composer-actions">
+                <span id="composer-status" class="composer-status" role="status"></span>
+                <button id="btn-send" class="send-btn" type="submit" disabled>发送</button>
+              </div>
+            </div>
+          </form>
+        </section>
         <footer class="statusbar">
           <span id="conn-state" class="conn-state">连接中…</span>
           <span id="stats-summary" class="stats-summary"></span>

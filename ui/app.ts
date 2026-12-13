@@ -2,6 +2,7 @@ import { App, applyDocumentTheme, applyHostStyleVariables } from '@modelcontextp
 import { looseObject, boolean, optional } from 'zod/mini';
 import { button, clockDuration, element, setText, type TimelineEvent } from './timeline';
 import { setupSettings, type SettingsSummary, type SettingsResult } from './settings';
+import { setupComposer, type QueuedMessage, type SendResult } from './composer';
 import { PollLoop } from './poll-loop.js';
 import { buildHandoffPrompt, buildThreadReport, contextRemindText, fileUri, formatContextUsage, modelContext } from './ui-utils.js';
 import { compact } from '../src/usage.js';
@@ -12,7 +13,7 @@ import { demoCompact, demoHistory } from './demo';
 
 const ToggleAuxPaneResultSchema = looseObject({ isError: optional(boolean()) });
 type Page = {
-  settingsSummary?: SettingsSummary; runs: RunSummary[]; selectedRun: RunDetail | null; events: TimelineEvent[];
+  settingsSummary?: SettingsSummary; queuedMessages?: QueuedMessage[]; runs: RunSummary[]; selectedRun: RunDetail | null; events: TimelineEvent[];
   nextSeq: number; hasMore?: boolean; firstRetainedSeq?: number; hostSupportsAuxPane?: boolean; resetCursor?: boolean;
 };
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -37,8 +38,7 @@ let runs: RunSummary[] = [];
 let pinned = false;
 let lastLive: string | undefined;
 let connected = false;
-let demo: ReturnType<typeof demoHistory>['pages'] | undefined;
-let readDemoSettings: ReturnType<typeof demoHistory>['settings'] | undefined;
+let demo: ReturnType<typeof demoHistory> | undefined;
 let hostSupportsAuxPane = false;
 let stopping: string | null = null;
 let filter = 'all';
@@ -46,13 +46,37 @@ let query = '';
 let autoScroll = true;
 let frame = 0;
 let timer: number | undefined;
+async function composerTool(name: string, args: Record<string, unknown>) {
+  const res = await app.callServerTool({ name, arguments: args });
+  if (res.isError || !res.structuredContent) {
+    const reason = res.content?.find(part => part.type === 'text');
+    throw new Error(reason?.type === 'text' ? reason.text : '操作失败，请重试');
+  }
+  return res.structuredContent;
+}
+const composer = setupComposer({
+  send: async args => demo ? demo.send(args) : await composerTool('app_send_message', args) as SendResult,
+  cancel: async id => {
+    if (demo) return demo.queue.delete(id);
+    return !!(await composerTool('app_cancel_queued', { queue_id: id })).cancelled;
+  },
+  refresh: started => {
+    if (started) {
+      if (!runs.some(r => r.runId === started.runId)) runs = [started, ...runs];
+      nav.load(runs);
+      selectRun(started.runId, true);
+    } else if (demo) render();
+    else refresh();
+    if (demo || started) viewport.scrollTop = viewport.scrollHeight;
+  },
+});
 const settings = setupSettings(async (target, patch) => {
-  if (demo && readDemoSettings) return readDemoSettings(target, demo.get(target.run_id || '')?.detail, patch);
+  if (demo) return demo.settings(target, demo.pages.get(target.run_id || '')?.detail, patch);
   const res = await app.callServerTool({ name: patch ? 'app_update_settings' : 'app_get_settings',
     arguments: { ...target, ...patch } });
   if (res.isError || !res.structuredContent) throw new Error('宿主未返回设置');
   return res.structuredContent as SettingsResult;
-}, keys => nav.setOverrides(keys));
+}, (keys, model) => { nav.setOverrides(keys); composer.setModel(model); });
 
 const feedbackTimers = new WeakMap<HTMLElement, ReturnType<typeof setTimeout>>();
 function feedback(el: HTMLElement, message: string) {
@@ -212,7 +236,7 @@ compactButton.addEventListener('click', async () => {
     let started: RunSummary;
     if (demo) {
       const page = demoCompact({ ...run, context });
-      demo.set(page.detail.runId, page);
+      demo.pages.set(page.detail.runId, page);
       started = page.detail;
     } else {
       const response = await app.callServerTool({ name: 'app_compact_thread', arguments: { run_id: run.runId, thread_id: threadId } });
@@ -242,11 +266,13 @@ function render(page?: Page) {
   nav.render(thread);
   // A page can be for an earlier turn whose events are still loading.
   // Only the primary turn owns the dispatch preview.
-  const summary = page?.selectedRun?.runId === target?.runId ? page?.settingsSummary : undefined;
+  const selectedPage = page?.selectedRun?.runId === target?.runId ? page : undefined;
+  const queue = demo ? [...demo.queue.values()].filter(item => item.runId === target?.runId) : selectedPage?.queuedMessages;
+  composer.render(thread, nav.workspaceKey, queue);
   const runId = target?.runId || selectedId;
   const filtered = nav.workspaceKey && (!runId || thread?.workspaceKey === nav.workspaceKey);
   settings.setTarget({ ...(runId && { run_id: runId }), ...(filtered && { workspace_key: nav.workspaceKey }) },
-    [target?.conversationId, target?.threadId, target?.cwd], summary);
+    [target?.conversationId, target?.threadId, target?.cwd], selectedPage?.settingsSummary);
   renderContext(thread);
   setText(title, thread?.title || '等待 Gemini 派发任务');
   title.title = thread ? thread.cwd + ' · ' + thread.title : '';
@@ -272,7 +298,7 @@ function render(page?: Page) {
       turn.timeline.setFilter(filter, query);
     }
     if (stream.children[i] !== turn.node) stream.insertBefore(turn.node, stream.children[i] || null);
-    const preview = demo?.get(r.runId);
+    const preview = demo?.pages.get(r.runId);
     let events: TimelineEvent[] = [];
     let floor = 0;
     if (preview) {
@@ -383,8 +409,9 @@ kill.addEventListener('click', async () => {
   render();
   try {
     if (demo) {
-      const page = demo.get(r.runId)!;
+      const page = demo.pages.get(r.runId)!;
       page.detail.status = 'killed';
+      page.detail.canSteer = false;
       page.detail.finishedAt = Date.now();
       page.detail.durationMs = page.detail.finishedAt - page.detail.startedAt;
       page.events.push({ seq: ++page.detail.eventCount, ts: page.detail.finishedAt, kind: 'run_finished', data: { status: 'killed' } });
@@ -462,12 +489,10 @@ $('btn-jump-live').addEventListener('click', () => {
 });
 
 function loadDemoMode() {
-  const history = demoHistory();
-  demo = history.pages;
-  readDemoSettings = history.settings;
+  demo = demoHistory();
   document.documentElement.dataset.theme = new URLSearchParams(location.search).get('theme') === 'dark' ? 'dark' : 'light';
   setText($('conn-state'), '本地预览');
-  runs = Array.from(demo.values(), p => p.detail);
+  runs = Array.from(demo.pages.values(), p => p.detail);
   nav.load(runs);
   selectRun('run-live-1', false);
 }

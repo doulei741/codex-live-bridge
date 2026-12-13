@@ -1,5 +1,6 @@
 import type { RunSummary, RunDetail } from './turn';
 import type { TimelineEvent as NormalizedEvent } from './timeline';
+import type { QueuedMessage, SendArgs, SendResult } from './composer';
 import { computeContextTelemetry } from '../src/usage.js';
 import { settingsTarget } from '../src/settings-view.js';
 import { demoSettings } from './settings';
@@ -10,6 +11,7 @@ export function demoHistory() {
   const demoRuns: RunSummary[] = [
     {
       runId: 'run-live-1',
+      canSteer: true,
       title: '验证 JSONL 事件解析与边界测试',
       mode: 'exec',
       model: 'gpt-6.2-sol',
@@ -141,7 +143,7 @@ export function demoHistory() {
   demoPages.set(previous.runId, { detail: previous, events: previousEvents });
   const external: RunDetail = { ...demoDetail, runId: 'ext-demo-cli', threadId: 'demo-cli', source: 'external',
     model: 'gpt-6.2-astra', reasoningEffort: 'ultra', serviceTier: 'ultrafast',
-    externalReadOnly: true, conversationId: '', conversationTitle: '', title: '核对演示稿资源', prompt: '检查演示稿中的本地图片链接。', cwd: '/work/roadshow-ppt',
+    externalReadOnly: true, canSteer: false, conversationId: '', conversationTitle: '', title: '核对演示稿资源', prompt: '检查演示稿中的本地图片链接。', cwd: '/work/roadshow-ppt',
     startedAt: now - 231000, resumedFromThreadId: null, filesChanged: [], usage: null, commandCount: 0,
     eventCount: 1, activityPreview: '校验图片链接', configSource: undefined,
     context: computeContextTelemetry({ usedTokens: 191216, windowTokens: 258400, updatedAt: now }) };
@@ -171,7 +173,39 @@ export function demoHistory() {
   for (const page of demoPages.values()) page.detail.eventCount = page.events.at(-1)?.seq || 0;
   const settings = demoSettings({ workspaceKey: settingsTarget({}, external).workspaceKey,
     conversationKey: settingsTarget({}, robot).conversationKey });
-  return { pages: demoPages, settings };
+  const queue = new Map<string, QueuedMessage & { runId: string }>();
+  function send({ run_id, prompt, delivery, workspace_key }: SendArgs): SendResult {
+    const page = demoPages.get(run_id || '');
+    const run = page?.detail;
+    const ts = Date.now();
+    const id = crypto.randomUUID();
+    if (page && run?.status === 'running') {
+      if (delivery === 'queue') {
+        if ([...queue.values()].filter(item => item.runId === run.runId).length >= 10) throw new Error('每个会话最多排队 10 条指令');
+        const queuedItem = { id, prompt, runId: run.runId };
+        queue.set(id, queuedItem);
+        return { action: 'queued', queuedItem };
+      }
+      page.events.push(
+        { seq: ++run.eventCount, ts, kind: 'user_steer', status: 'completed', data: { text: prompt, delivery: 'steered' } },
+        { seq: ++run.eventCount, ts, kind: 'agent_message', status: 'completed', data: { text: '收到，我会按这条补充指令继续。' } },
+      );
+      (run.steeredMessages ??= []).push({ text: prompt, ts });
+      return { action: 'steered' };
+    }
+    const { model, reasoningEffort, serviceTier } = settings({ workspace_key }, run).effectivePreview;
+    const detail: RunDetail = {
+      ...run, runId: id, mode: 'exec', trigger: 'user', source: 'bridge', externalReadOnly: false, canSteer: false,
+      title: prompt.slice(0, 72), prompt, model, reasoningEffort, serviceTier, configSource: undefined, steeredMessages: [],
+      sandbox: run?.sandbox || 'workspace-write', cwd: run?.cwd || workspace_key || '/work/codex-bridge',
+      threadId: run?.threadId || id, resumedFromThreadId: run?.threadId, status: 'completed',
+      startedAt: ts, finishedAt: ts, durationMs: 0, exitCode: 0, stderr: '', error: null, finalOutput: '已收到你的指令。',
+      eventCount: 1, commandCount: 0, filesChanged: [], usage: null, activityPreview: '',
+    };
+    demoPages.set(id, { detail, events: [{ seq: 1, ts, kind: 'agent_message', status: 'completed', data: { text: detail.finalOutput } }] });
+    return { action: 'started', run: detail };
+  }
+  return { pages: demoPages, settings, queue, send };
 }
 
 export function demoCompact(run: RunSummary) {
@@ -183,7 +217,7 @@ export function demoCompact(run: RunSummary) {
     compactionCount: (before?.compactionCount || 0) + 1, beforeCompactTokens: before?.usedTokens,
     afterCompactTokens: afterTokens, lastCompactedAt: now, updatedAt: now });
   const detail: RunDetail = { ...run, runId: 'demo-compact-' + crypto.randomUUID(), source: 'bridge', externalReadOnly: false,
-    mode: 'compact', sandbox: 'read-only', resumedFromThreadId: run.threadId, title: '手动压缩上下文', status: 'completed',
+    mode: 'compact', trigger: 'manual', sandbox: 'read-only', resumedFromThreadId: run.threadId, title: '手动压缩上下文', status: 'completed',
     prompt: '用户在 Codex Live 手动触发原生上下文压缩（/compact）', finalOutput: '上下文已压缩，可以继续当前线程。',
     usage: null, context, startedAt: now, finishedAt: now, durationMs: 0, exitCode: 0, stderr: '', error: null,
     eventCount: 1, commandCount: 0, filesChanged: [], activityPreview: '' };

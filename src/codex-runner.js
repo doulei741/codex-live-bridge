@@ -10,6 +10,7 @@ const { parseCodexLine, systemLog, truncateText, TEXT_LIMIT } = require('./event
 const { EFFORTS, SERVICE_TIERS, normalizeServiceTier, fileStamp, readAvailableModels, withWriteLock } = require('./settings-store');
 const { computeContextTelemetry, reconcileRolloutContext } = require('./usage');
 const { readThreadRolloutContext, writerIsActive } = require('./external-session-watcher');
+const { createAppServerTurn } = require('./app-server-turn');
 
 const activeRuns = new Map();
 
@@ -315,14 +316,16 @@ function spawnCodex(binary, args, cwd, codexHome, spawnImpl) {
 
 // Multiple Gemini windows can share the snapshot directory. Publish the run
 // reservation before releasing the per-thread lock so both writers see it.
-function admitThreadRun(runStore, threadId, mode, codexHome, create) {
+function admitThreadRun(runStore, threadId, mode, codexHome, create, trigger) {
   if (!threadId) return create();
   function checkAndCreate() {
     runStore.sync();
     const compact = mode === 'compact';
-    if (runStore.hasActiveRunForThread(threadId, compact ? undefined : 'compact') ||
+    const exclusive = compact || trigger === 'user';
+    if (runStore.hasActiveRunForThread(threadId, exclusive ? undefined : 'compact') ||
         (compact && writerIsActive(codexHome, threadId))) {
-      const message = compact ? 'Thread already has a running turn. Wait for it to finish or stop it before compacting.'
+      const message = trigger === 'user' ? 'Thread already has a running turn. Refresh and try again.'
+        : compact ? 'Thread already has a running turn. Wait for it to finish or stop it before compacting.'
         : 'Context compaction is running. Wait for it to finish before resuming.';
       throw Object.assign(new Error(message), { code: 'THREAD_BUSY' });
     }
@@ -336,7 +339,7 @@ function admitThreadRun(runStore, threadId, mode, codexHome, create) {
 function startCodexRun({
   runStore, prompt, cwd = process.cwd(), title, mode = 'exec',
   model, reasoningEffort, serviceTier, sandbox, resumeThreadId, conversationId, conversationTitle,
-  ephemeral = false, skipGitRepoCheck = true, timeoutMs,
+  ephemeral = false, skipGitRepoCheck = true, timeoutMs, transport, trigger = 'gemini',
   spawnImpl = spawn, codexBinOverride, codexHome, settings, fieldScopes, localConfig, availableModels,
 }) {
   mode = mode === 'review' ? 'review' : 'exec';
@@ -354,13 +357,24 @@ function startCodexRun({
   sandbox = mode === 'review' || sandbox === 'read-only' ? 'read-only' : 'workspace-write';
   timeoutMs = Number.isFinite(timeoutMs) ? Math.max(5_000, Math.min(1_800_000, timeoutMs)) : 600_000;
   cwd = path.resolve(cwd);
-  const run = admitThreadRun(runStore, resumedFromThreadId, mode, codexHome, () => runStore.createRun({
-    prompt, cwd, title: title?.trim() || deriveTitle(prompt, mode),
-    mode, model, reasoningEffort, serviceTier, configSource: resolved.configSource, sandbox, resumedFromThreadId,
-    conversationId, conversationTitle, availableModels, ephemeral,
-  }));
+  const binary = codexBinOverride || resolveCodexBinary();
+  const envTransport = process.env.CODEX_BRIDGE_TRANSPORT;
+  transport ??= ['app-server', 'exec'].includes(envTransport) ? envTransport : /\.[cm]?js$/i.test(binary) ? 'exec' : 'app-server';
+  if (!['app-server', 'exec'].includes(transport)) throw new TypeError('Invalid Codex transport');
+  let previousContext;
+  const run = admitThreadRun(runStore, resumedFromThreadId, mode, codexHome, () => {
+    if (transport === 'app-server' && resumedFromThreadId) {
+      previousContext = runStore.findLatestRunByThread(resumedFromThreadId, { persistentOnly: true })?.context;
+    }
+    return runStore.createRun({
+      prompt, cwd, title: title?.trim() || deriveTitle(prompt, mode), trigger,
+      mode, model, reasoningEffort, serviceTier, configSource: resolved.configSource, sandbox, resumedFromThreadId,
+      conversationId, conversationTitle, availableModels, ephemeral,
+    });
+  }, trigger);
   const { runId } = run;
   let child;
+  let app;
   let outDir;
   let outFile;
   let timer;
@@ -394,6 +408,17 @@ function startCodexRun({
     activeRuns.delete(runId);
     flushStdout?.();
     flushStderr?.();
+    if (app) {
+      app.close();
+      // Give stdin time to deliver turn/interrupt and let Codex flush its
+      // rollout on EOF. Bound shutdown if it does not exit on its own.
+      if (child.exitCode == null && child.signalCode == null) {
+        const force = setTimeout(() => terminateChild(child), 750);
+        force.unref();
+        child.once('close', () => clearTimeout(force));
+        child.stdin.end();
+      }
+    }
     let { finalOutput, threadId } = runStore.getRun(runId);
     if (!finalOutput && outFile) {
       try {
@@ -414,12 +439,14 @@ function startCodexRun({
   }
 
   function stop(status, error) {
+    if (settled) return false;
+    try { app?.interrupt(); } catch { /* The child may already have exited. */ }
     if (!finish(status, null, error)) return false;
-    terminateChild(child);
+    if (!app) terminateChild(child);
     return true;
   }
 
-  try {
+  function execArgs() {
     outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-bridge-out-'));
     outFile = path.join(outDir, 'last-message.txt');
     const args = resumedFromThreadId ? ['exec', 'resume'] : ['exec'];
@@ -432,7 +459,13 @@ function startCodexRun({
     if (ephemeral) args.push('--ephemeral');
     if (resumedFromThreadId) args.push(resumedFromThreadId);
     args.push('-');
-    child = spawnCodex(codexBinOverride || resolveCodexBinary(), args, cwd, codexHome, spawnImpl);
+    return args;
+  }
+
+  try {
+    const args = transport === 'exec' ? execArgs() : ['app-server', '--listen', 'stdio://'];
+    child = spawnCodex(binary, args, cwd, codexHome, spawnImpl);
+    if (transport === 'app-server') app = createAppServerTurn({ runStore, run, stdin: child.stdin, finish, previousContext });
   } catch (error) {
     finish('failed', null, error.message);
     cleanup();
@@ -440,6 +473,11 @@ function startCodexRun({
   }
 
   flushStdout = lineBuffer(child.stdout, line => {
+    if (app) {
+      if (settled) return;
+      try { app.onLine(line); } catch (error) { finish('failed', null, error.message); }
+      return;
+    }
     const events = parseCodexLine(line);
     if (events[0]?.data.level === 'error' && !events[0].itemId) reportedError = events[0].data.text;
     for (const event of events) runStore.addEvent(runId, event);
@@ -454,17 +492,25 @@ function startCodexRun({
     if (finish('failed', null, error.message)) cleanup();
   });
   child.once('close', (code, signal) => {
-    const status = code === 0 ? 'completed' : 'failed';
-    const error = code === 0 ? null : signal ? `Codex exited on ${signal}` : `Codex exited with code ${code}`;
+    if (app && !settled) {
+      const flush = flushStdout;
+      flushStdout = null;
+      flush();
+    }
+    const status = !app && code === 0 ? 'completed' : 'failed';
+    const error = app ? `App-server exited before turn/completed (${signal || code})`
+      : code === 0 ? null : signal ? `Codex exited on ${signal}` : `Codex exited with code ${code}`;
     finish(status, code, error);
     cleanup();
   });
-  activeRuns.set(runId, () => stop('killed', 'Run was stopped'));
+  activeRuns.set(runId, { app, stop: () => stop('killed', 'Run was stopped') });
   timer = setTimeout(() => stop('timed_out', `Run timed out after ${timeoutMs} ms`), timeoutMs);
   timer.unref();
   // A child that exits before consuming stdin can emit EPIPE before its close event.
-  child.stdin.on('error', () => {});
-  child.stdin.end(prompt, 'utf8');
+  child.stdin.on('error', error => { if (app) finish('failed', null, error.message); });
+  if (app) {
+    try { app.start(); } catch (error) { finish('failed', null, error.message); }
+  } else child.stdin.end(prompt, 'utf8');
   return runStore.getRun(runId) || run;
 }
 
@@ -500,7 +546,7 @@ function startCodexCompact({
       serviceTier = selectedTier(latest?.serviceTier) || resolved.serviceTier;
     }
     return runStore.createRun({
-      mode: 'compact', sandbox: 'read-only', resumedFromThreadId: threadId, cwd,
+      mode: 'compact', trigger, sandbox: 'read-only', resumedFromThreadId: threadId, cwd,
       model, reasoningEffort, serviceTier, conversationId, conversationTitle,
       configSource: fieldScopes && resolved.configSource,
       title: title?.trim() || (trigger === 'gemini' ? 'Gemini 触发上下文压缩' : '手动压缩上下文'),
@@ -650,7 +696,7 @@ function startCodexCompact({
       const message = compactedObserved ? 'Compaction ended before turn/completed' : 'App-server exited before compaction completed';
       finish('failed', code, `${message} (${signal || code})`);
     });
-    activeRuns.set(runId, () => finish('killed', null, 'Run was stopped'));
+    activeRuns.set(runId, { stop: () => finish('killed', null, 'Run was stopped') });
     const timeout = Number.isFinite(timeoutMs) ? Math.max(5000, Math.min(600000, timeoutMs)) : 180000;
     timer = setTimeout(() => finish('timed_out', null, `Compaction timed out after ${timeout} ms`), timeout);
     timer.unref();
@@ -662,10 +708,21 @@ function startCodexCompact({
 }
 
 function killRun(runId) {
-  return activeRuns.get(runId)?.() ?? false;
+  return activeRuns.get(runId)?.stop() ?? false;
+}
+
+function canSteerRun(runId) {
+  return activeRuns.get(runId)?.app?.canSteer() ?? false;
+}
+
+async function steerRun(runId, prompt) {
+  const active = activeRuns.get(runId);
+  if (!active) return { steered: false, reason: 'NOT_RUNNING' };
+  if (!active.app?.canSteer()) return { steered: false, reason: 'NOT_STEERABLE' };
+  return active.app.steer(prompt);
 }
 
 module.exports = {
   resolveCodexBinary, clampReasoningEffort, readLocalCodexConfig, resolveExecutionConfig, isValidResumeThreadId,
-  startCodexRun, startCodexCompact, killRun, terminateChild,
+  startCodexRun, startCodexCompact, killRun, canSteerRun, steerRun, terminateChild,
 };

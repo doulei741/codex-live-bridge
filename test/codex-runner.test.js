@@ -6,9 +6,164 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { readLocalCodexConfig, startCodexRun, startCodexCompact, killRun, resolveCodexBinary, terminateChild,
-  resolveExecutionConfig } = require('../src/codex-runner');
+  resolveExecutionConfig, canSteerRun, steerRun } = require('../src/codex-runner');
 const { RunStore } = require('../src/run-store');
 const { createFakeCodexFixture } = require('./helpers/stdio.cjs');
+
+function appFixture(t) {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-turn-test-'));
+  const runStore = new RunStore({ dataDir: path.join(cwd, 'store') });
+  t.after(() => {
+    for (const run of runStore.listRuns()) if (run.status === 'running') killRun(run.runId);
+    runStore.close();
+  });
+  const requests = () => fs.readFileSync(path.join(cwd, 'requests.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  return { cwd, codexHome: cwd, runStore, requests, transport: 'app-server',
+    codexBinOverride: path.join(__dirname, 'helpers', 'run-app-server.cjs') };
+}
+
+async function waitUntil(check) {
+  const end = Date.now() + 5000;
+  while (!check()) {
+    if (Date.now() > end) assert.fail('Timed out waiting for ' + check);
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+}
+
+test('app-server streams bounded item updates and telemetry, steers once and resumes with the scoped profile', async t => {
+  const opts = appFixture(t);
+  const { runStore, requests, cwd } = opts;
+  const { runId } = startCodexRun({ ...opts, prompt: 'HOLD initial' });
+  assert.deepEqual(await steerRun(runId, 'early'), { steered: false, reason: 'NOT_STEERABLE' });
+  await waitUntil(() => runStore.getRun(runId).finalOutput === 'hello world');
+  const live = runStore.getRun(runId);
+  assert.equal(live.canSteer, true);
+  assert.equal(canSteerRun(runId), true);
+  assert.equal(live.trigger, 'gemini');
+  assert.equal(live.context.source, 'app_server');
+  assert.equal(live.context.usedPercent, 35);
+  assert.deepEqual(live.usage, { input_tokens: 20000, cached_input_tokens: 19200, output_tokens: 1500, reasoning_output_tokens: 300 });
+  const events = () => runStore.getEvents(runId).events;
+  assert.equal(events().filter(e => e.kind === 'turn_started').length, 1);
+  assert.equal(events().findLast(e => e.kind === 'command').data.output, 'v24.22.2');
+  assert.equal(events().findLast(e => e.kind === 'reasoning').data.text, 'checking versions');
+  assert.equal(events().filter(e => e.kind === 'agent_message').length, 2);
+  assert.deepEqual(live.filesChanged, [{ path: 'a.js', kind: 'add' }, { path: 'b.js', kind: 'delete' }, { path: 'c.js', kind: 'update' }]);
+  assert.deepEqual(events().filter(e => e.kind === 'tool_call').map(e => e.data.result),
+    ['{"ok":true}', '{"agent":"ready"}', 'agent · mini']);
+  assert.equal(events().find(e => e.kind === 'web_search').data.query, 'release');
+  assert.deepEqual(await steerRun(runId, 'reject'), { steered: false, reason: 'STEER_REJECTED', error: 'mock steer rejected' });
+  const sent = await steerRun(runId, 'finish');
+  assert.ok(sent.steered && sent.turnId);
+  const { run } = await runStore.waitForRun(runId, 5000);
+  assert.equal(run.status, 'completed', run.error || run.stderr);
+  assert.equal(run.canSteer, false);
+  assert.equal(canSteerRun(runId), false);
+  assert.equal(run.commandCount, 1);
+  assert.equal(run.finalOutput, 'Completed: HOLD initial');
+  assert.deepEqual(run.steeredMessages.map(m => m.text), ['finish']);
+  assert.deepEqual(events().filter(e => e.kind === 'user_steer').map(e => e.data), [{ text: 'finish', delivery: 'steered' }]);
+  assert.equal(events().findLast(e => e.kind === 'command').durationMs, 123);
+  assert.equal(events().findLast(e => e.kind === 'command').data.output, 'v24.22.2');
+  assert.equal(events().findLast(e => e.kind === 'reasoning').data.text, 'Checked\nversions');
+  assert.deepEqual(events().find(e => e.kind === 'turn_completed').data.usage, live.usage);
+  assert.deepEqual(await steerRun(runId, 'too late'), { steered: false, reason: 'NOT_RUNNING' });
+
+  const resumed = startCodexRun({ ...opts, resumeThreadId: live.threadId, trigger: 'user', mode: 'review',
+    settings: { model: 'preferred', reasoningEffort: 'high', serviceTier: 'priority' }, prompt: 'verify' });
+  const result = (await runStore.waitForRun(resumed.runId, 5000)).run;
+  assert.equal(result.status, 'completed', result.error || result.stderr);
+  assert.equal(result.trigger, 'user');
+  assert.equal(result.threadId, live.threadId);
+  const log = requests();
+  assert.equal(log.find(m => m.id === 'interactive').error.code, -32601);
+  assert.deepEqual(log.find(m => m.method === 'turn/start').params.sandboxPolicy, { type: 'workspaceWrite', writableRoots: [cwd] });
+  assert.deepEqual(log.find(m => m.method === 'thread/resume').params, { threadId: live.threadId, cwd, excludeTurns: true,
+    approvalPolicy: 'never', sandbox: 'read-only', model: 'preferred', serviceTier: 'priority' });
+  assert.deepEqual(log.findLast(m => m.method === 'turn/start').params, {
+    threadId: live.threadId, input: [{ type: 'text', text: 'verify' }], cwd, model: 'preferred', effort: 'high',
+    serviceTier: 'priority', approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly' },
+  });
+});
+
+test('app-server sends interrupt before shutdown and settles pending steer requests', async t => {
+  const opts = appFixture(t);
+  const { runId } = startCodexRun({ ...opts, prompt: 'HOLD until stopped', ephemeral: true });
+  await waitUntil(() => canSteerRun(runId));
+  const pending = steerRun(runId, 'ignore');
+  assert.equal(killRun(runId), true);
+  assert.equal(killRun(runId), false);
+  assert.equal(opts.runStore.getRun(runId).status, 'killed');
+  assert.equal((await pending).steered, false);
+  await waitUntil(() => opts.requests().some(m => m.method === 'turn/interrupt'));
+  assert.equal(opts.requests().find(m => m.method === 'thread/start').params.ephemeral, true);
+});
+
+test('app-server handles result-only activation, bounded output and a late steer acknowledgement', async t => {
+  const opts = appFixture(t);
+  fs.writeFileSync(path.join(opts.cwd, 'mock-app-server.json'), JSON.stringify({ resultOnly: true, flood: true }));
+  const { runId } = startCodexRun({ ...opts, prompt: 'HOLD pending' });
+  await waitUntil(() => canSteerRun(runId));
+  const setTimer = global.setTimeout;
+  let expire;
+  const timeout = t.mock.method(global, 'setTimeout', (fn, delay, ...args) => {
+    if (delay === 10_000) expire = fn;
+    return setTimer(fn, delay, ...args);
+  });
+  const pending = steerRun(runId, 'reject');
+  timeout.mock.restore();
+  expire();
+  assert.deepEqual(await pending, { steered: false, reason: 'STEER_REJECTED', error: 'turn/steer timed out' });
+  assert.equal((await steerRun(runId, 'finish')).steered, true);
+  const { run } = await opts.runStore.waitForRun(runId, 5000);
+  assert.equal(run.status, 'completed', run.error || run.stderr);
+  const command = opts.runStore.getEvents(runId).events.findLast(e => e.kind === 'command');
+  assert.ok(command.data.output.length <= 65536);
+  assert.match(command.data.output, /truncated [0-9]+ chars/);
+});
+
+test('transport defaults to app-server for native binaries, with explicit overrides taking precedence over the environment', async t => {
+  const original = process.env.CODEX_BRIDGE_TRANSPORT;
+  t.after(() => {
+    if (original === undefined) delete process.env.CODEX_BRIDGE_TRANSPORT;
+    else process.env.CODEX_BRIDGE_TRANSPORT = original;
+  });
+  const opts = appFixture(t);
+  delete process.env.CODEX_BRIDGE_TRANSPORT;
+  let invoked;
+  const native = startCodexRun({ ...opts, prompt: 'native', transport: undefined, codexBinOverride: 'codex-fixture',
+    spawnImpl(binary, args, options) {
+      invoked = { binary, args, options };
+      return require('node:child_process').spawn(process.execPath, [opts.codexBinOverride, ...args], options);
+    },
+  });
+  assert.equal(invoked.binary, 'codex-fixture');
+  assert.deepEqual(invoked.args, ['app-server', '--listen', 'stdio://']);
+  assert.equal(invoked.options.windowsHide, true);
+  assert.equal(invoked.options.detached, process.platform !== 'win32');
+  assert.equal((await opts.runStore.waitForRun(native.runId, 5000)).run.status, 'completed');
+  process.env.CODEX_BRIDGE_TRANSPORT = 'app-server';
+  const env = startCodexRun({ ...opts, transport: undefined, prompt: 'HOLD env' });
+  await waitUntil(() => canSteerRun(env.runId));
+  const threadId = opts.runStore.getRun(env.runId).threadId;
+  assert.throws(() => startCodexRun({ ...opts, prompt: 'race', resumeThreadId: threadId, trigger: 'user' }), { code: 'THREAD_BUSY' });
+  killRun(env.runId);
+  const exec = startCodexRun({ ...opts, transport: 'exec', codexBinOverride: createFakeCodexFixture(opts.cwd), prompt: 'exec' });
+  assert.deepEqual(await steerRun(exec.runId, 'no'), { steered: false, reason: 'NOT_STEERABLE' });
+  assert.equal((await opts.runStore.waitForRun(exec.runId, 5000)).run.status, 'completed');
+});
+
+test('app-server surfaces handshake failures and failed turns without falling back to exec', async t => {
+  for (const [failId, expected] of [[1, 'Rejected initialize'], [2, 'Rejected thread/start'], [3, 'Rejected turn/start'], [0, 'mock failure']]) {
+    const opts = appFixture(t);
+    fs.writeFileSync(path.join(opts.cwd, 'mock-app-server.json'), JSON.stringify({ failId }));
+    const { runId } = startCodexRun({ ...opts, prompt: 'FAIL' });
+    const { run } = await opts.runStore.waitForRun(runId, 5000);
+    assert.equal(run.status, 'failed', run.stderr);
+    assert.equal(run.error, expected);
+    assert.equal(canSteerRun(runId), false);
+  }
+});
 
 function compactFixture(t, options = {}, threadId = 'thr-compact-test') {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-compact-test-'));

@@ -20,6 +20,56 @@ function log(text) {
   return { kind: 'system_log', data: { level: 'info', text } };
 }
 
+test('steering belongs to the live owner, while bounded guidance survives peer reads and restart', t => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-steer-'));
+  const store = new RunStore({ dataDir });
+  const { runId, trigger, steeredMessages } = store.createRun(runOptions);
+  assert.equal(trigger, 'gemini');
+  assert.deepEqual(steeredMessages, []);
+  store.setRunSteerable(runId, true);
+  store.recordSteer(runId, 'a'.repeat(2100));
+  const peer = new RunStore({ dataDir });
+  t.after(() => { peer.close(); store.close(); });
+  const [summary] = store.listRuns();
+  assert.equal(summary.canSteer, true);
+  assert.equal(summary.activityPreview, '收到用户实时指令');
+  assert.equal(peer.getRun(runId).canSteer, false);
+  assert.equal(peer.getRun(runId).externalReadOnly, true);
+  assert.deepEqual(peer.getRun(runId).steeredMessages, summary.steeredMessages);
+  assert.equal(summary.steeredMessages[0].text.length, 2000);
+  summary.steeredMessages[0].text = 'mutated';
+  assert.match(store.getRun(runId).steeredMessages[0].text, /^a+/);
+  peer.recordSteer(runId, 'ignored');
+  const done = store.finishRun(runId, { status: 'completed' });
+  assert.equal(done.canSteer, false);
+  const restored = new RunStore({ dataDir });
+  t.after(() => restored.close());
+  assert.deepEqual(restored.getRun(runId), done);
+  assert.equal(restored.getEvents(runId).events[1].data.text.length, 2100);
+});
+
+test('per-thread queues are bounded, copy on read, and migrate when a fresh run gets its thread ID', () => {
+  const store = new RunStore();
+  const { runId } = store.createRun(runOptions);
+  const key = 'run:' + runId;
+  const first = store.enqueueMessage(key, { runId, prompt: 'first' });
+  first.prompt = 'mutated';
+  store.addEvent(runId, { kind: 'thread_started', data: { threadId: 'real' } });
+  assert.deepEqual(store.listQueued(key), []);
+  const [migrated] = store.listQueued('real');
+  assert.equal(migrated.id, first.id);
+  assert.equal(migrated.queueKey, 'real');
+  migrated.prompt = 'changed';
+  for (let i = 1; i < 10; i++) store.enqueueMessage('real', { prompt: String(i) });
+  assert.throws(() => store.enqueueMessage('real', { prompt: 'extra' }), { code: 'QUEUE_FULL' });
+  const other = store.enqueueMessage('other', { prompt: 'independent' });
+  assert.equal(store.shiftQueued('real').prompt, 'first');
+  assert.equal(store.cancelQueued(first.id), false);
+  assert.equal(store.cancelQueued(other.id), true);
+  assert.deepEqual(store.listQueued('other'), []);
+  assert.equal(store.listQueued('real').length, 9);
+});
+
 test('reusable threads respect workspace, conversation, exclusions and the most recent persistent turn', () => {
   const store = new RunStore();
   const options = { ...runOptions, cwd: 'E:\\Work\\Repo', conversationId: 'review' };
@@ -109,7 +159,7 @@ function fakeRunner(options = {}) {
   const run = startCodexRun({
     runStore,
     prompt: 'hello, 世界\nsecond line',
-    codexBinOverride: 'fixture-codex',
+    codexBinOverride: 'fixture-codex', transport: 'exec',
     spawnImpl(binary, args, spawnOptions) {
       invocation = { binary, args, spawnOptions, outFile: args[args.indexOf('-o') + 1] };
       return child;
@@ -814,7 +864,7 @@ test('runner uses the output file fallback and cleans up on close, spawn error a
   let output;
   const runStore = new RunStore();
   const failed = startCodexRun({
-    runStore, prompt: 'test', codexBinOverride: 'fixture-codex',
+    runStore, prompt: 'test', codexBinOverride: 'fixture-codex', transport: 'exec',
     spawnImpl(binary, args) {
       output = args[args.indexOf('-o') + 1];
       throw new Error('synchronous spawn failure');

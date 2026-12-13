@@ -48,6 +48,26 @@ Gemini 调用 `codex_start` 时，`conversation_title` 描述当前讨论的主�
 2. To continue the **Codex conversation**, pass the previous result’s `run.threadId` as `resume_thread_id`, with the same working directory and a new prompt. Each dispatch gets its own bridge run ID.
 3. **外部 CLI** marks read-only activity from local root Codex CLI sessions. Stop an external run in its terminal. The monitor can stop bridge processes owned by its server.
 
+## Send directly to GPT · 直接向 GPT 发送指令
+
+Type in the **Codex Live** bottom composer. **Enter** sends and **Shift+Enter** inserts a line break. On an idle persistent thread, **发送** continues that thread using its current scoped settings. With no thread selected it starts a conversation in the selected workspace.
+
+在 **Codex Live** 底部输入指令，按 **Enter** 发送，按 **Shift+Enter** 换行。空闲时会按当前生效的配置续接原线程，未选中对话时会在当前工作区新建对话。直接发送的轮次标记为 **用户 → GPT**。
+
+| While a turn runs · 运行期间 | What happens · 发送方式 |
+| --- | --- |
+| **实时插话** | Send guidance to the active turn through `turn/steer`. The dialogue and Markdown export show the acknowledged message. 补充指令直接送入本轮，确认后显示为 **用户实时插话 → GPT**。 |
+| **本轮后排队** | Send follow-ups in order after successful completion. Cancel any pending message with **取消**. 当前轮次成功结束后逐条发送，执行前可取消。压缩中或使用 `exec` 时只可排队。 |
+| **外部执行中** | Wait for the external CLI or owning window to finish. 外部 CLI 或其他窗口执行期间，输入栏只读。 |
+
+Each thread holds up to 10 pending messages in the owning server's memory. Failure, cancellation or timeout pauses delivery. Use **取回** to move a pending message back into the composer for editing, or cancel it before continuing. Restarting the server clears the queue.
+
+每个线程最多排队 10 条，保存在当前后台进程的内存中。失败、中止或超时后，待发消息保留在队列中。点击 **取回** 可移回输入栏编辑后手动发送，也可以取消。重启服务会清空队列。若升级后输入栏提示后台尚未重连，请先等待现有任务结束，再重连插件。
+
+Native Codex runs use `codex app-server` over stdio. Set `CODEX_BRIDGE_TRANSPORT=exec` for the legacy CLI. The app uses `app_send_message` and `app_cancel_queued`. Gemini sees accepted steering in `codex_wait` and `codex_status` under `User mid-turn guidance`. The next matching dispatch reports recent direct turns in `Note [USER_TURNS]`.
+
+默认通过 `codex app-server` 的 `turn/steer` 实时插话。旧版 CLI 可设置 `CODEX_BRIDGE_TRANSPORT=exec`。面板通过 `app_send_message` 发送，通过 `app_cancel_queued` 取消排队。Gemini 等待或查询进度时能看到实时指令，下次派发时能看到同一线程或工作区内同一对话的直接操作摘要。
+
 ## Dialogue controls · 面板操作
 
 - Short prompts appear in full. Long prompts display six complete lines and an expansion control. The rail opens while a turn runs. Click a completed rail to review commands, reasoning and changed files.

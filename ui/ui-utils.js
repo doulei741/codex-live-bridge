@@ -170,7 +170,7 @@ function trimExpiredRows(latestBySequence, firstRetainedSeq, remove) {
 function eventFilters(event) {
   const tags = ['all'];
   if (['command', 'tool_call'].includes(event.kind)) tags.push('command');
-  if (['agent_message', 'reasoning'].includes(event.kind)) tags.push('message');
+  if (['agent_message', 'user_steer', 'reasoning'].includes(event.kind)) tags.push('message');
   if (event.kind === 'file_change') tags.push('file');
   if (event.status === 'failed' || event.data.level === 'error' || event.data.error ||
       (event.kind === 'command' && event.data.exitCode != null && event.data.exitCode !== 0) ||
@@ -196,7 +196,7 @@ function exportMarkdown(run, events, level = 1, title = run.title) {
   if (run.resumedFromThreadId) lines.push('- Resumed from: ' + run.resumedFromThreadId);
   if (run.usage) lines.push('- Tokens: ' + formatUsage(run.usage));
   if (run.context) lines.push('- ' + formatContextSummary(run.context));
-  lines.push('', section + 'Prompt', '', fenced(run.prompt), '', section + 'Commands');
+  lines.push('', section + (run.trigger === 'user' ? 'Prompt · 用户 → GPT' : 'Prompt'), '', fenced(run.prompt), '', section + 'Commands');
   for (const e of events) if (e.kind === 'command') {
     const state = e.data.exitCode != null ? 'exit ' + e.data.exitCode : e.status;
     lines.push('', heading + '## ' + [state, formatItemDuration(e.durationMs)].filter(Boolean).join(' · '), '',
@@ -204,8 +204,12 @@ function exportMarkdown(run, events, level = 1, title = run.title) {
   }
   lines.push('', section + 'Changed files', '', ...(run.filesChanged || []).map(f => '- ' + f.kind + ' · ' + f.path));
   if (run.error) lines.push('', section + 'Error', '', fenced(run.error));
-  const messages = events.filter(e => e.kind === 'agent_message' && e.data.text && e.data.text !== run.finalOutput);
-  if (messages.length) lines.push('', section + 'Commentary', '', messages.map(e => e.data.text).join('\n\n'));
+  const messages = [];
+  for (const { kind, data } of events) {
+    if (kind === 'user_steer') messages.push('**用户实时插话 → GPT**\n\n' + fenced(data.text));
+    if (kind === 'agent_message' && data.text && data.text !== run.finalOutput) messages.push(data.text);
+  }
+  if (messages.length) lines.push('', section + 'Commentary', '', messages.join('\n\n'));
   lines.push('', section + 'Final answer', '', run.finalOutput || run.stderr || '—');
   return lines.join('\n');
 }

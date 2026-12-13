@@ -9,8 +9,9 @@ const { ExternalSessionWatcher, readThreadRolloutContext } = require('./external
 const { SettingsStore, readAvailableModels, EFFORTS, POLICY_MODES, SERVICE_TIER_CHOICES } = require('./settings-store');
 const { settingsTarget, settingsView, settingsSummary } = require('./settings-view');
 const { normalizeWorkspacePath } = require('./workspace-key');
-const { RunStore } = require('./run-store');
-const { startCodexRun, startCodexCompact, killRun, isValidResumeThreadId, readLocalCodexConfig, resolveExecutionConfig } = require('./codex-runner');
+const { RunStore, queueKey } = require('./run-store');
+const { startCodexRun, startCodexCompact, killRun, canSteerRun, steerRun,
+  isValidResumeThreadId, readLocalCodexConfig, resolveExecutionConfig } = require('./codex-runner');
 const { truncateText } = require('./event-parser');
 const { formatUsage, formatContextSummary, formatContextAdvisory, reconcileRolloutContext } = require('./usage');
 
@@ -103,6 +104,26 @@ const tools = [
     _meta: appOnly,
   },
   {
+    name: 'app_send_message',
+    description: 'Send a direct user turn, steer the current turn or queue a follow-up.',
+    inputSchema: {
+      type: 'object', additionalProperties: false, required: ['prompt'],
+      properties: {
+        prompt: { ...string, minLength: 1 }, delivery: { ...string, enum: ['auto', 'steer', 'queue'], default: 'auto' },
+        ...compactTarget, cwd: string, workspace_key: string, conversation_id: string, conversation_title: string,
+        sandbox: { ...string, enum: ['workspace-write', 'read-only'] },
+      },
+    },
+    _meta: appOnly,
+  },
+  {
+    name: 'app_cancel_queued',
+    description: 'Cancel a pending follow-up before dispatch.',
+    inputSchema: { type: 'object', additionalProperties: false, required: ['queue_id'],
+      properties: { queue_id: { ...string, minLength: 1 } } },
+    _meta: appOnly,
+  },
+  {
     name: 'app_get_settings',
     description: 'Read shared Codex Live settings, model capabilities and dispatch preview.',
     inputSchema: { type: 'object', properties: settingsArgs }, _meta: appOnly,
@@ -183,7 +204,8 @@ function getState(store, { selected_run_id, workspace_key, after_seq = 0, limit 
   // A server crash can roll the persisted cursor back past the last UI delivery.
   const resetCursor = !!selectedRun && after_seq > selectedRun.eventCount;
   const page = store.getEvents(selectedRun?.runId, resetCursor ? 0 : after_seq, limit);
-  return { serverTime: Date.now(), runs, selectedRun, ...page, ...(resetCursor ? { resetCursor } : {}) };
+  const queuedMessages = selectedRun ? store.listQueued(queueKey(selectedRun)) : [];
+  return { serverTime: Date.now(), runs, selectedRun, queuedMessages, ...page, ...(resetCursor ? { resetCursor } : {}) };
 }
 
 async function getMonitorState(store, args) {
@@ -223,7 +245,8 @@ function limitMonitorPage(state) {
 
 function previewRun(run) {
   if (!run) return null;
-  const preview = { ...run, filesChanged: [], usage: null };
+  const preview = { ...run, filesChanged: [], usage: null,
+    steeredMessages: run.steeredMessages.slice(-1).map(m => ({ ...m, text: truncateText(m.text, 120) })) };
   for (const key of ['title', 'model', 'cwd', 'threadId', 'resumedFromThreadId', 'conversationId', 'conversationTitle']) {
     if (typeof preview[key] === 'string') preview[key] = truncateText(preview[key], 120);
   }
@@ -320,12 +343,13 @@ function policyFeedback(run) {
   return applied.length ? `Policy applied${scope}: ${runConfigText(run)} (${applied.join(', ')}).` : '';
 }
 
-function startResult(action, state, activeRunId, summary, context, threadId, reusableThread) {
+function startResult(action, state, activeRunId, summary, context, threadId, reusableThread, recentUserTurns = []) {
   const advisory = formatContextAdvisory(context, threadId);
   const payload = {
     action, activeRunId, settingsSummary: summary, runs: state.runs, selectedRun: state.selectedRun, events: [], nextSeq: 0,
     ...(context ? { context } : {}),
     ...(reusableThread && { reusableThread }),
+    ...(recentUserTurns.length && { recentUserTurns }),
   };
   // Reserve enough room for cursor growth and JSON separators when appending events.
   const budget = MAX_START_BYTES - 64;
@@ -350,7 +374,8 @@ function startResult(action, state, activeRunId, summary, context, threadId, reu
   const tip = reusableThread && `Tip [THREAD_REUSE]: Conversation already has an idle healthy Codex thread (${reusableThread.threadId}`
     + (reusableThread.usedPercent != null ? `, ${reusableThread.usedPercent}% context` : '')
     + `). For same-task follow-ups, pass resume_thread_id="${reusableThread.threadId}" to reuse warm context and maximize prompt cache hits.`;
-  return toolResult([advisory, text, action === 'started' && policyFeedback(state.selectedRun), tip].filter(Boolean).join('\n'), payload);
+  const note = recentUserTurns.length ? `Note [USER_TURNS]: The user sent ${recentUserTurns.length} direct turn(s) to GPT on this thread since your last dispatch (latest: ${JSON.stringify(truncateText(recentUserTurns[0].prompt, 180))}). Treat the user's direct instructions as authoritative.` : '';
+  return toolResult([advisory, text, action === 'started' && policyFeedback(state.selectedRun), note, tip].filter(Boolean).join('\n'), payload);
 }
 
 function buildReviewPrompt(prompt, focus) {
@@ -363,12 +388,18 @@ function buildReviewPrompt(prompt, focus) {
   ].filter(Boolean).join('\n');
 }
 
+function userGuidance(run) {
+  const messages = run.steeredMessages;
+  return messages?.length ? `User mid-turn guidance (${messages.length}):\n` +
+    messages.map(m => '- ' + m.text.replace(/\n/g, '\n  ')).join('\n') : '';
+}
+
 function formatWaitSummary(result) {
   const { run, timedOutWaiting } = result;
   const sec = (run.durationMs / 1000).toFixed(1);
   const metadata = `[${runConfigText(run)} | sandbox=${run.sandbox} | status=${run.status} | exit=${run.exitCode ?? 'n/a'} | thread=${run.threadId || 'n/a'} | duration=${sec}s]`;
   const header = [runAdvisory(run), metadata, policyFeedback(run),
-    formatContextSummary(run.context)].filter(Boolean).join('\n');
+    formatContextSummary(run.context), userGuidance(run)].filter(Boolean).join('\n');
   if (timedOutWaiting) {
     return `${header}\nCodex is still running (${run.commandCount} commands, ${run.eventCount} events so far). Call codex_wait again with {"run_id":"${run.runId}"} to continue waiting.`;
   }
@@ -418,7 +449,7 @@ async function waitForResult(store, id, waitMs, compact = false) {
   const result = await store.waitForRun(id, waitMs);
   if (!result.run) return { ...toolResult('Run not found.', result), isError: true };
   const run = refreshRunContext(store, result.run);
-  const payload = { ...result, run, context: run.context || null,
+  const payload = { ...result, run, steeredMessages: run.steeredMessages, context: run.context || null,
     contextAdvisory: runAdvisory(run) || null };
   if (compact) Object.assign(payload, { action: 'compacted', activeRunId: id, threadId: run.threadId });
   const isError = !result.timedOutWaiting && run.status !== 'completed';
@@ -450,6 +481,79 @@ function compactThread(store, args, fromApp) {
     { action: 'compacting', activeRunId: run.runId, threadId, run });
 }
 
+function startUserTurn(store, { prompt, cwd, threadId, conversationId, conversationTitle, sandbox }) {
+  const target = settingsTarget({ cwd: targetCwd(cwd), thread_id: threadId, conversation_id: conversationId });
+  const config = settingsPayload(store, {}, target);
+  return startCodexRun({
+    runStore: store, prompt, cwd: target.cwd, mode: 'exec', sandbox, trigger: 'user',
+    resumeThreadId: threadId || undefined, conversationId, conversationTitle,
+    settings: config.settings, fieldScopes: config.fieldScopes, localConfig: config.localConfig, availableModels: config.availableModels,
+  });
+}
+
+// One subscriber per MCP process/store. Read settings at dispatch time, including
+// changes made while queued. Leave the head available if admission fails.
+const drainingStores = new WeakSet();
+function enableQueueDrain(store) {
+  if (drainingStores.has(store)) return;
+  drainingStores.add(store);
+  store.onRunFinished(run => {
+    if (run.status !== 'completed') return;
+    const key = queueKey(run);
+    const [item] = store.listQueued(key);
+    if (!item) return;
+    const threadId = run.ephemeral ? null : run.threadId || run.resumedFromThreadId;
+    if (store.hasActiveRunForThread(threadId)) return;
+    try {
+      const next = startUserTurn(store, { ...item, threadId });
+      store.shiftQueued(key);
+      store.moveQueue(key, next);
+    } catch (error) {
+      process.stderr.write(`Could not dispatch queued message: ${error.message}\n`);
+    }
+  });
+}
+
+async function sendMessage(store, args) {
+  const prompt = args.prompt.trim();
+  if (!prompt) throw new RpcError(-32602, 'Prompt cannot be empty');
+  store.sync();
+  const selected = args.run_id && store.getRun(args.run_id);
+  if (args.run_id && !selected) throw new RpcError(-32602, 'Unknown run_id');
+  const threadId = args.thread_id?.trim() || (!selected?.ephemeral && selected?.threadId) || selected?.resumedFromThreadId || null;
+  if (threadId && !isValidResumeThreadId(threadId)) throw new RpcError(-32602, 'Invalid thread_id');
+  const latest = threadId && threadIdentity(store, threadId, store.findLatestRunByThread(threadId, { persistentOnly: true }));
+  const active = threadId ? store.findActiveRunForThread(threadId) : selected?.status === 'running' ? selected : null;
+  const message = {
+    prompt, threadId, cwd: args.cwd || latest?.cwd || selected?.cwd || args.workspace_key?.trim() || process.cwd(),
+    conversationId: args.conversation_id ?? latest?.conversationId ?? selected?.conversationId,
+    conversationTitle: args.conversation_title ?? latest?.conversationTitle ?? selected?.conversationTitle,
+    sandbox: args.sandbox || active?.sandbox || latest?.sandbox || 'workspace-write',
+  };
+  if (!active) {
+    const run = startUserTurn(store, message);
+    return toolResult('已发送给 GPT。', { action: 'started', activeRunId: run.runId, threadId: run.threadId || threadId,
+      delivery: 'started', run });
+  }
+  if (active.externalReadOnly || active.source === 'external') {
+    return { ...toolResult('当前任务由外部 CLI 或其他窗口执行，请等待本轮结束后再发送。',
+      { action: 'blocked', reason: 'EXTERNAL_RUNNING' }), isError: true };
+  }
+  const activeRunId = active.runId;
+  const target = { activeRunId, threadId: active.threadId || threadId };
+  if (args.delivery !== 'queue' && canSteerRun(activeRunId)) {
+    const steered = await steerRun(activeRunId, prompt);
+    if (steered.steered) return toolResult('已实时发送给正在执行的 GPT。', { action: 'steered', ...target, delivery: 'steered' });
+    if (args.delivery === 'steer') throw new RpcError(-32602, steered.error || '当前轮次暂不支持实时插话，可切换为本轮后排队发送');
+    // The turn can finish while waiting for the RPC. Re-resolve the target
+    // instead of adding to a queue whose completion notification already fired.
+    if (store.getRun(activeRunId)?.status === 'completed') return sendMessage(store, { ...args, delivery: 'queue' });
+  }
+  enableQueueDrain(store);
+  const queuedItem = store.enqueueMessage(queueKey(active), { ...message, threadId: target.threadId, runId: activeRunId });
+  return toolResult('已加入队列，将在当前轮次完成后自动发送。', { action: 'queued', ...target, delivery: 'queued', queuedItem });
+}
+
 async function callTool(store, { name, arguments: args = {} }, client) {
   const tool = tools.find(entry => entry.name === name);
   if (!tool) throw new RpcError(-32602, 'Unknown tool');
@@ -478,6 +582,7 @@ async function callTool(store, { name, arguments: args = {} }, client) {
           if (reusableThread && !isValidResumeThreadId(reusableThread.threadId)) reusableThread = null;
         } catch { /* Unreadable history must not prevent a new dispatch. */ }
       }
+      const recentUserTurns = store.findRecentUserTurns(target);
       const run = startCodexRun({
         settings: config.settings, fieldScopes: config.fieldScopes, localConfig: config.localConfig, availableModels: config.availableModels,
         runStore: store, prompt: effectivePrompt, cwd: target.cwd,
@@ -487,7 +592,8 @@ async function callTool(store, { name, arguments: args = {} }, client) {
         reasoningEffort: args.reasoning_effort, serviceTier: args.service_tier, skipGitRepoCheck: args.skip_git_repo_check,
         timeoutMs: args.timeout_ms, resumeThreadId: args.resume_thread_id,
       });
-      return startResult('started', getState(store, { selected_run_id: run.runId, limit: 20 }), run.runId, summary, context, threadId, reusableThread);
+      return startResult('started', getState(store, { selected_run_id: run.runId, limit: 20 }),
+        run.runId, summary, context, threadId, reusableThread, recentUserTurns);
     }
     case 'codex_wait':
       return waitForResult(store, args.run_id, waitDuration(args));
@@ -499,8 +605,8 @@ async function callTool(store, { name, arguments: args = {} }, client) {
       const run = refreshRunContext(store, store.getRun(args.run_id));
       if (!run) return { ...toolResult('Run not found.', { run: null }), isError: true };
       const advisory = runAdvisory(run);
-      return toolResult([advisory, `Codex is ${run.status}.`, formatContextSummary(run.context)].filter(Boolean).join('\n'),
-        { run, context: run.context || null, contextAdvisory: advisory || null });
+      return toolResult([advisory, `Codex is ${run.status}.`, formatContextSummary(run.context), userGuidance(run)].filter(Boolean).join('\n'),
+        { run, steeredMessages: run.steeredMessages, context: run.context || null, contextAdvisory: advisory || null });
     }
     case 'codex_kill':
     case 'app_kill_run': {
@@ -514,6 +620,10 @@ async function callTool(store, { name, arguments: args = {} }, client) {
       return toolResult(killed ? 'Codex run stopped.' : 'No live run to stop.',
         { runId: args.run_id, killed, run: store.getRun(args.run_id) });
     }
+    case 'app_send_message':
+      return sendMessage(store, args);
+    case 'app_cancel_queued':
+      return toolResult('Queue updated.', { cancelled: store.cancelQueued(args.queue_id), queueId: args.queue_id });
     case 'app_get_state': {
       const state = limitMonitorPage(await getMonitorState(store, args));
       const target = args.workspace_key && !args.selected_run_id
@@ -591,6 +701,7 @@ async function dispatch(store, method, params, client = {}) {
       try {
         return await callTool(store, params, client);
       } catch (error) {
+        if (error.code === 'QUEUE_FULL') throw new RpcError(-32602, 'QUEUE_FULL · 每个会话最多排队 10 条指令');
         if (error.code === 'THREAD_BUSY') return { ...toolResult(error.message, { run: null, errorCode: 'THREAD_BUSY' }), isError: true };
         if (error.code === 'UNSUPPORTED_EFFORT' || error.code === 'UNSUPPORTED_SERVICE_TIER') throw new RpcError(-32602, error.message);
         if (error.code === 'SETTINGS_UNREADABLE') throw new RpcError(-32603, error.message);

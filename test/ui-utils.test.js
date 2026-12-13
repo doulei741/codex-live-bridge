@@ -175,6 +175,20 @@ test('export reports raw shell and separates prompt, output fences, files, final
   assert.ok(context.length < 4800 && !context.includes(raw));
 });
 
+test('live user instructions stay in dialogue order and export as literal prompt text', () => {
+  const steer = { kind: 'user_steer', status: 'completed', data: { text: 'Check\n```\n# Important' } };
+  assert.deepEqual(eventFilters(steer), ['all', 'message']);
+  const report = exportMarkdown({ title: 'Fix', trigger: 'user', prompt: 'Please fix', finalOutput: 'Done' }, [
+    { kind: 'agent_message', data: { text: 'Starting' } },
+    steer,
+    { kind: 'agent_message', data: { text: 'Understood' } },
+    { kind: 'agent_message', data: { text: 'Done' } },
+  ]);
+  assert.match(report, /## Prompt · 用户 → GPT/);
+  assert.ok(report.includes('Starting\n\n**用户实时插话 → GPT**\n\n````\n' + steer.data.text + '\n````\n\nUnderstood'));
+  assert.equal(report.match(/Done/g).length, 1);
+});
+
 test('monitor labels distinguish every recorded speed from legacy runs with no tier', () => {
   const run = { model: 'gpt', reasoningEffort: 'high' };
   for (const [serviceTier, label] of [['default', '标准'], ['priority', '快速'], ['ultrafast', '超快'], [null, '速度未记录']]) {

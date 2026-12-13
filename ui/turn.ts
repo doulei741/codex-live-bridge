@@ -11,6 +11,9 @@ export interface ContextTelemetry {
 export interface RunSummary {
   runId: string; title: string; cwd: string; model: string; reasoningEffort: string; mode: string; sandbox: string;
   serviceTier?: string | null;
+  trigger?: 'gemini' | 'user' | 'manual';
+  canSteer?: boolean;
+  steeredMessages?: { text: string; ts: number }[];
   ephemeral?: boolean;
   context?: ContextTelemetry | null;
   source?: string; externalReadOnly?: boolean; conversationId?: string; conversationTitle?: string;
@@ -96,7 +99,9 @@ export class Turn {
   update(run: RunSummary, index: number, total: number, primary: boolean, canAttach: boolean, events: TimelineEvent[] = [], floor = 0) {
     this.summary = run;
     const external = run.source === 'external';
-    setText(this.sender, run.mode === 'compact' ? '上下文压缩' : external ? '外部 CLI → GPT' : 'Gemini → GPT');
+    const user = run.trigger === 'user' && run.mode !== 'compact';
+    this.sender.classList.toggle('sender-user', user);
+    setText(this.sender, run.mode === 'compact' ? '上下文压缩' : user ? '用户 → GPT' : external ? '外部 CLI → GPT' : 'Gemini → GPT');
     this.compactBadge.hidden = run.mode !== 'compact';
     this.number.hidden = total <= 1;
     setText(this.number, '第 ' + (index + 1) + ' 轮');

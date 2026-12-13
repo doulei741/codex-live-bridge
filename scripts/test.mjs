@@ -22,7 +22,7 @@ const home = dir('home');
 const temp = dir('tmp');
 const env = {
   ...process.env, HOME: home, USERPROFILE: home, TMP: temp, TEMP: temp, TMPDIR: temp,
-  CODEX_HOME: dir('codex-home'), CODEX_BRIDGE_DATA_DIR: dir('data'), CODEX_CLI_PATH: '',
+  CODEX_HOME: dir('codex-home'), CODEX_BRIDGE_DATA_DIR: dir('data'), CODEX_CLI_PATH: '', CODEX_BRIDGE_TRANSPORT: '',
   LOCALAPPDATA: dir('local'), APPDATA: dir('roaming'), XDG_CONFIG_HOME: dir('config'),
   XDG_CACHE_HOME: dir('cache'), max_effort: '', CODEX_BRIDGE_UI_HTML: '',
 };

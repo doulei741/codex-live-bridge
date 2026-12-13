@@ -26,6 +26,15 @@ const result = await esbuild.build({
   plugins: [{
     name: 'monitor-locales',
     setup(build) {
+      // ext-apps 1.7.5 imports the whole Zod namespace, including a dynamic
+      // import used only for JSON Schema conversion. Expose the same helpers
+      // statically so esbuild can drop unused validators and the JIT compiler.
+      build.onLoad({ filter: /[\\/]ext-apps[\\/]dist[\\/]src[\\/]app\.js$/ }, ({ path: file }) => ({
+        contents: "import { toJSONSchema as appToJSONSchema } from 'zod/v4';\n" +
+          fs.readFileSync(file, 'utf8')
+            .replaceAll(/import\{z as (\w+)\}from"zod\/v4"/g, 'import * as $1 from "zod/v4"')
+            .replace('import("zod/v4")', 'Promise.resolve({z:{toJSONSchema:appToJSONSchema}})'),
+      }));
       // The public App entry shares Zod with our schema. Only the two UI
       // languages need diagnostic dictionaries in the offline browser bundle.
       build.onLoad({ filter: /[\\/]zod[\\/]v4[\\/]locales[\\/]index\.js$/ }, ({ path: file }) => ({

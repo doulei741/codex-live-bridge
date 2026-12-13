@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
-const { extractChangedFiles } = require('./event-parser');
+const { extractChangedFiles, truncateText } = require('./event-parser');
 const { FILE_LOCK_ERRORS, publishSnapshot, retryFileLock } = require('./atomic-json');
 const { withWriteLock, resolveModelContextWindow } = require('./settings-store');
 const { computeContextTelemetry, reconcileRolloutContext, shouldRecommendHandoff } = require('./usage');
@@ -13,7 +13,7 @@ const MAX_EVENTS = 2_000;
 const MAX_RUNS = 50;
 const HOT_RUN_CACHE_SIZE = 6;
 const ACTIVITY = { agent_message: 'GPT 回复中', reasoning: '思考中', file_change: '更新文件',
-  turn_started: '开始执行', run_started: '启动 Codex', context_compaction: '压缩上下文中' };
+  turn_started: '开始执行', run_started: '启动 Codex', context_compaction: '压缩上下文中', user_steer: '收到用户实时指令' };
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'killed', 'timed_out']);
 const SNAPSHOT_NAME = /^([\da-f-]{36}|ext-[\w-]{1,128})\.json(?:\.([\da-f-]{36})\.tmp)?$/i;
 
@@ -33,6 +33,10 @@ function activityPreview(event) {
 function summarize(run) {
   const { prompt, finalOutput, stderr, error, ...summary } = run;
   return summary;
+}
+
+function queueKey(run) {
+  return run.threadId || run.resumedFromThreadId || 'run:' + run.runId;
 }
 
 function snapshotStamp(stat) {
@@ -75,6 +79,8 @@ function timeItem(event, starts) {
 
 class RunStore {
   #runs = new Map();
+  #queues = new Map();
+  #finishedListeners = new Set();
   #hot = new Set();
   #runsDir;
   #changeWaiters = new Map();
@@ -223,6 +229,7 @@ class RunStore {
 
   close() {
     this.#closed = true;
+    this.#finishedListeners.clear();
     this.#directoryWatcher?.close();
     clearTimeout(this.#pendingSync);
     clearInterval(this.#syncTimer);
@@ -271,6 +278,86 @@ class RunStore {
   findLatestRunByThread(threadId, { persistentOnly = false } = {}) {
     const entry = this.#latestThreadEntry(threadId, { persistentOnly });
     return entry ? this.getRun(entry.run.runId) : null;
+  }
+
+  findActiveRunForThread(threadId) {
+    if (!threadId) return null;
+    const entry = this.#newestFirst().find(({ run }) => run.status === 'running' &&
+      (run.threadId === threadId || run.resumedFromThreadId === threadId));
+    return entry ? this.#detail(entry) : null;
+  }
+
+  findRecentUserTurns({ threadId, cwd, conversationId }) {
+    const workspace = normalizeWorkspacePath(cwd).key;
+    const id = conversationId?.trim();
+    const recent = [];
+    for (const { run } of this.#newestFirst()) {
+      if (run.source !== 'bridge') continue;
+      const sameThread = threadId && (run.threadId === threadId || run.resumedFromThreadId === threadId);
+      if (!sameThread && !(id && workspace && run.conversationId === id && normalizeWorkspacePath(run.cwd).key === workspace)) continue;
+      const trigger = run.trigger ?? (run.mode === 'compact' ? 'manual' : 'gemini');
+      if (trigger === 'gemini') break;
+      if (trigger === 'user') {
+        const { runId, title, startedAt, status } = run;
+        const prompt = this.getRun(runId)?.prompt || title || '';
+        recent.push({ runId, threadId: run.threadId || run.resumedFromThreadId, title: truncateText(title || '', 120),
+          prompt: truncateText(prompt, 500), startedAt, status });
+      }
+    }
+    return recent;
+  }
+
+  onRunFinished(listener) {
+    this.#finishedListeners.add(listener);
+    return () => this.#finishedListeners.delete(listener);
+  }
+
+  enqueueMessage(queueKey, item) {
+    const queue = this.#queues.get(queueKey) || [];
+    if (queue.length >= 10) throw Object.assign(new Error('QUEUE_FULL'), { code: 'QUEUE_FULL' });
+    const queued = { ...item, id: randomUUID(), queueKey, createdAt: Date.now() };
+    queue.push(queued);
+    this.#queues.set(queueKey, queue);
+    this.notifyChange();
+    return { ...queued };
+  }
+
+  listQueued(queueKey) {
+    return (this.#queues.get(queueKey) || []).map(item => ({ ...item }));
+  }
+
+  // A new run may receive its thread ID after a message is already queued.
+  // Exec can also return a different ID when it resumes an older thread.
+  moveQueue(from, run) {
+    const to = queueKey(run);
+    const queue = this.#queues.get(from);
+    if (!queue || from === to) return;
+    const threadId = run.threadId || run.resumedFromThreadId;
+    for (const item of queue) Object.assign(item, { threadId, queueKey: to, runId: run.runId });
+    this.#queues.delete(from);
+    this.#queues.set(to, [...(this.#queues.get(to) || []), ...queue]);
+    this.notifyChange();
+  }
+
+  cancelQueued(queueId) {
+    for (const [key, queue] of this.#queues) {
+      const index = queue.findIndex(item => item.id === queueId);
+      if (index === -1) continue;
+      queue.splice(index, 1);
+      if (!queue.length) this.#queues.delete(key);
+      this.notifyChange();
+      return true;
+    }
+    return false;
+  }
+
+  shiftQueued(queueKey) {
+    const queue = this.#queues.get(queueKey);
+    if (!queue) return null;
+    const item = queue.shift();
+    if (!queue.length) this.#queues.delete(queueKey);
+    this.notifyChange();
+    return item;
   }
 
   findReusableThread({ cwd, conversationId, excludeRunId, excludeThreadId }, readContext) {
@@ -557,6 +644,9 @@ class RunStore {
   #detail({ run, owned }) {
     return {
       ...run,
+      trigger: run.trigger ?? (run.mode === 'compact' ? 'manual' : 'gemini'),
+      canSteer: !!(owned && run.status === 'running' && run.canSteer),
+      steeredMessages: (run.steeredMessages ?? []).map(message => ({ ...message })),
       serviceTier: run.serviceTier ?? '', // Older snapshots did not record the actual speed.
       ...(run.status === 'running' && !owned ? { externalReadOnly: true } : {}),
       durationMs: run.finishedAt === null ? Math.max(0, Date.now() - run.startedAt) : run.durationMs,
@@ -568,10 +658,12 @@ class RunStore {
   }
 
   createRun({ title, mode, model, reasoningEffort, serviceTier = '', sandbox, cwd, prompt, configSource, resumedFromThreadId = null,
-    conversationId, conversationTitle, threadId = null, availableModels, ephemeral = false }) {
+    conversationId, conversationTitle, threadId = null, availableModels, ephemeral = false,
+    trigger = mode === 'compact' ? 'manual' : 'gemini' }) {
     const run = {
       source: 'bridge', ...(configSource ? { configSource } : {}), ...(ephemeral && { ephemeral: true }),
       runId: randomUUID(), title, mode, model, reasoningEffort, serviceTier, sandbox, cwd,
+      trigger, canSteer: false, steeredMessages: [],
       conversationId: conversationId?.trim() || null, conversationTitle: conversationTitle?.trim() || null,
       status: 'running', threadId, resumedFromThreadId, startedAt: Date.now(), finishedAt: null,
       durationMs: 0, exitCode: null, eventCount: 0, commandCount: 0, filesChanged: [],
@@ -589,15 +681,44 @@ class RunStore {
     return this.#detail(entry);
   }
 
+  setRunSteerable(runId, value) {
+    const entry = this.#runs.get(runId);
+    if (!entry?.owned || entry.run.status !== 'running' || entry.run.canSteer === value) return;
+    entry.run.canSteer = !!value;
+    this.notifyChange(runId);
+  }
+
+  updateRunUsage(runId, usage) {
+    const entry = this.#runs.get(runId);
+    if (!entry?.owned || entry.run.status !== 'running') return;
+    entry.run.usage = { ...usage };
+    this.#schedulePersist(entry);
+    this.notifyChange(runId);
+  }
+
+  recordSteer(runId, text) {
+    const event = this.addEvent(runId, { kind: 'user_steer', status: 'completed',
+      data: { text: truncateText(text), delivery: 'steered' } });
+    if (!event) return;
+    const entry = this.#runs.get(runId);
+    const messages = entry.run.steeredMessages;
+    messages.push({ text: truncateText(text, 2000), ts: event.ts });
+    if (messages.length > 20) messages.shift();
+    this.#persist(entry);
+  }
+
   addEvent(runId, event) {
     const entry = this.#runs.get(runId);
     if (!entry?.owned || entry.run.status !== 'running') return null;
     const { run, commandIds } = entry;
     switch (event.kind) {
-      case 'thread_started':
+      case 'thread_started': {
+        const key = queueKey(run);
         run.threadId = typeof event.data.threadId === 'string' ? event.data.threadId : null;
+        if (run.threadId) this.moveQueue(key, run);
         this.#reconcileBridge(run);
         break;
+      }
       case 'turn_completed': {
         run.usage = event.data.usage;
         if (run.usage && !['app_server', 'rollout'].includes(run.context?.source)) {
@@ -643,7 +764,7 @@ class RunStore {
     const { run } = entry;
     const finishedAt = Date.now();
     const durationMs = Math.max(0, finishedAt - run.startedAt);
-    Object.assign(run, { status, exitCode, error, finishedAt, durationMs });
+    Object.assign(run, { status, exitCode, error, finishedAt, durationMs, canSteer: false });
     if (finalOutput !== undefined) run.finalOutput = finalOutput;
     if (stderr !== undefined) run.stderr = stderr;
     this.#append(entry, {
@@ -657,6 +778,7 @@ class RunStore {
     this.#touch(entry);
     this.#prune();
     this.notifyChange();
+    for (const listener of this.#finishedListeners) listener(detail);
     return detail;
   }
 
@@ -805,4 +927,4 @@ class RunStore {
   }
 }
 
-module.exports = { RunStore, HOT_RUN_CACHE_SIZE, externalRunId };
+module.exports = { RunStore, HOT_RUN_CACHE_SIZE, externalRunId, queueKey };

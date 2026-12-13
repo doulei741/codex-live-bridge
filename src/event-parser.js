@@ -109,6 +109,52 @@ function parseItem(phase, item) {
   }
 }
 
+function normalizeAppServerChanges(changes) {
+  const entries = Array.isArray(changes) ? changes : Object.entries(changes || {}).map(([path, value]) =>
+    ({ path, kind: value?.kind ?? value }));
+  return normalizeChanges(entries.map(change => ({ path: change?.path, kind: change?.kind?.type ?? change?.kind })));
+}
+
+// Translate the v2 app-server spelling once so exec and app-server share
+// truncation, event statuses, and the shape of every timeline row.
+function parseAppServerItem(item, completed) {
+  if (!item) return null;
+  const parse = (type, data) => parseItem(completed ? 'item.completed' : 'item.started', { ...item, type, ...data });
+  switch (item.type) {
+    case 'agentMessage':
+      return parse('agent_message');
+    case 'reasoning': {
+      const text = value => Array.isArray(value)
+        ? value.map(part => typeof part === 'string' ? part : part?.text).filter(Boolean).join('\n') : value;
+      return parse('reasoning', { text: text(item.summary) || text(item.content) || item.text || '' });
+    }
+    case 'commandExecution': {
+      const event = parse('command_execution', {
+        command: Array.isArray(item.command) ? item.command.join(' ') : item.command,
+        aggregated_output: item.aggregatedOutput, exit_code: item.exitCode,
+      });
+      if (Number.isFinite(item.startedAt)) event.startedAt = item.startedAt;
+      if (Number.isFinite(item.durationMs)) event.durationMs = item.durationMs;
+      return event;
+    }
+    case 'fileChange':
+      return parse('file_change', { changes: normalizeAppServerChanges(item.changes) });
+    case 'mcpToolCall':
+      return parse('mcp_tool_call');
+    case 'collabAgentToolCall':
+    case 'subAgentActivity':
+      return parse('collab_tool_call', { tool: item.tool || item.kind,
+        agents_states: item.agentsStates || [item.agentPath, item.model, item.reasoningEffort].filter(Boolean).join(' · ') });
+    case 'webSearch':
+      return parse('web_search');
+    case 'contextCompaction':
+      return parse('context_compaction');
+    default:
+      // userMessage echoes are already represented by run.prompt or recordSteer.
+      return null;
+  }
+}
+
 function parseCodexLine(line) {
   if (!line.trim()) return [];
   let obj;
@@ -148,4 +194,4 @@ function extractChangedFiles(events) {
   return [...files.values()];
 }
 
-module.exports = { parseCodexLine, extractChangedFiles, systemLog, truncateText, messageData, TEXT_LIMIT };
+module.exports = { parseCodexLine, parseAppServerItem, extractChangedFiles, systemLog, truncateText, messageData, TEXT_LIMIT };
