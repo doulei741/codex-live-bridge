@@ -60,7 +60,7 @@ const html = template
 
 const outPath = path.join(distDir, 'ui.html');
 const bytes = Buffer.byteLength(html, 'utf8');
-if (bytes >= 350 * 1024) throw new Error(`UI bundle exceeds 350 KiB (${bytes} bytes)`);
+if (bytes >= 300 * 1024) throw new Error(`UI bundle exceeds 300 KiB (${bytes} bytes)`);
 fs.writeFileSync(outPath, html, 'utf8');
 
 console.log(`Built ${outPath} (${(bytes / 1024).toFixed(1)} KiB)`);

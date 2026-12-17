@@ -21,6 +21,35 @@ async function verifyWidth(page, width) {
 }
 
 for (const theme of ['light', 'dark']) {
+  test(`quota, Markdown tables and edited files fit the desktop layout in ${theme} mode`, async t => {
+    const page = await browser.newPage();
+    t.after(() => page.close());
+    const demo = pathToFileURL(path.join(__dirname, '../dist/ui.html'));
+    demo.search = 'demo=1&theme=' + theme;
+    for (const width of [360, 520, 780, 1024]) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.goto(demo.href);
+      assert.equal(await page.locator('.md-table-wrap tbody tr').count(), 2);
+      assert.equal(await page.locator('.edited-files-card:visible .edited-row').count(), 2);
+      assert.match(await page.locator('.edited-header').innerText(), /已编辑 2 个文件/);
+      assert.ok(await page.locator('.step-rail.live .rail-content').isHidden());
+      const trigger = page.locator('#quota-trigger');
+      assert.equal((await trigger.innerText()).trim(), '额度 84%');
+      assert.equal(await page.locator('#sidebar-quota').isVisible(), width >= 780);
+      await trigger.click();
+      await page.locator('#quota-panel').waitFor();
+      assert.match(await page.locator('#quota-panel').innerText(), /Pro Max[\s\S]*5 小时窗口[\s\S]*7 天周额度/);
+      assert.deepEqual(await page.locator('.quota-bar').evaluateAll(bars => bars.map(b => b.ariaValueNow)), ['84', '90']);
+      assert.match(await page.locator('.quota-reset').last().innerText(), /剩余 .*天 .*小时 · 重置于/);
+      await verifyWidth(page, width);
+      await page.locator('#quota-refresh').click();
+      await trigger.filter({ hasText: '83%' }).waitFor();
+      await page.keyboard.press('Escape');
+      assert.ok(await page.locator('#quota-panel').isHidden());
+      await verifyWidth(page, width);
+    }
+  });
+
   test(`composer steers, queues, and resumes the selected demo thread at every width in ${theme} mode`, async t => {
     const page = await browser.newPage();
     page.setDefaultTimeout(5000);
@@ -77,7 +106,7 @@ for (const theme of ['light', 'dark']) {
       await verifyWidth(page, width);
       await page.locator('.active-run').filter({ hasText: 'roadshow-ppt' }).click();
       assert.ok(await input.isDisabled() && await send.isDisabled());
-      assert.equal(await input.getAttribute('placeholder'), '外部 CLI 或其他窗口执行中，完成后可继续输入');
+      assert.equal(await input.getAttribute('placeholder'), '外部 CLI 执行中…');
       assert.ok(await delivery.isHidden() && await queue.isHidden());
       await verifyWidth(page, width);
       await page.locator('.active-run').filter({ hasText: 'codex-bridge' }).click();
@@ -103,7 +132,7 @@ for (const theme of ['light', 'dark']) {
       const turns = page.locator('.dialogue-turn');
       await turns.last().locator('.sender-user').waitFor();
       assert.equal(await turns.count(), 3);
-      assert.equal(await turns.last().locator('.prompt-header .sender').innerText(), '用户 → GPT');
+      assert.equal(await turns.last().locator('.prompt-header .sender').innerText(), '你');
       assert.equal(await turns.last().locator('.prompt-body').innerText(), '继续复核轨迹');
       assert.equal(await page.locator('#btn-resume').getAttribute('title'), 'codex resume sim-trajectory');
       assert.equal(await input.inputValue(), '');
@@ -333,7 +362,7 @@ test('empty composer opens the newly started user turn even with another live ru
   await page.evaluate(run => window.startUserTurn(run), run);
   await panel.locator('.prompt-body').filter({ hasText: args.prompt }).waitFor();
   assert.equal(await panel.locator('#run-title').innerText(), run.title);
-  assert.equal(await panel.locator('.prompt-header .sender').innerText(), '用户 → GPT');
+  assert.equal(await panel.locator('.prompt-header .sender').innerText(), '你');
   assert.equal(await input.inputValue(), '');
 });
 
@@ -344,7 +373,10 @@ test('legacy settings keep global controls usable until the MCP server reconnect
     const call = window.fixtureTool;
     window.fixtureTool = async params => {
       if (params.name === 'app_get_state') {
+        delete params.arguments.detail_only;
         const result = await call(params);
+        delete result.structuredContent.threadTurns;
+        delete result.structuredContent.quota;
         const { activeScope, overrideKeys, targetWorkspaceKey, targetConversationKey,
           hasWorkspaceOverride, hasConversationOverride, ...flat } = result.structuredContent.settingsSummary;
         result.structuredContent.settingsSummary = flat;
@@ -370,6 +402,8 @@ test('legacy settings keep global controls usable until the MCP server reconnect
   const model = drawer.locator('#settings-model');
   const status = drawer.locator('#settings-status');
   await trigger.locator('.trigger-options:not(:empty)').waitFor();
+  await panel.getByText('Ready for the follow-up.').waitFor();
+  assert.equal((await panel.locator('#quota-trigger').innerText()).trim(), '额度 --');
   const initialScope = await trigger.locator('.trigger-scope').textContent();
   await trigger.click();
   await drawer.waitFor();

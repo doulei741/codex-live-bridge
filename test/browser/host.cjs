@@ -83,7 +83,7 @@ async function openMonitor(t, browser, capabilities = {}, { multi = false, initi
   let first;
   if (multi) {
     first = store.createRun({ ...defaults, ...thread, title: 'Review the patch',
-      prompt: Array.from({ length: 10 }, (_, i) => 'Requirement ' + (i + 1)).join('\n') });
+      prompt: Array.from({ length: 11 }, (_, i) => 'Requirement ' + (i + 1)).join('\n') });
     store.addEvent(first.runId, { kind: 'thread_started', data: { threadId: 'round-one' } });
     store.addEvent(first.runId, { itemId: 'build', kind: 'command', status: 'completed',
       data: { command: 'node --version', exitCode: 0, output: 'Round-one command output' } });

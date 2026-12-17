@@ -10,9 +10,11 @@ import { Navigation, primary, type Thread } from './navigation';
 import { contextTarget } from './threads.js';
 import { Turn, type RunSummary, type RunDetail, type FileChange } from './turn';
 import { demoCompact, demoHistory } from './demo';
+import { setupQuota, type Quota } from './quota';
 
 const ToggleAuxPaneResultSchema = looseObject({ isError: optional(boolean()) });
 type Page = {
+  threadTurns?: (Pick<RunDetail, 'runId' | 'prompt' | 'finalOutput' | 'error'> & Partial<RunSummary>)[]; quota?: Quota | null;
   settingsSummary?: SettingsSummary; queuedMessages?: QueuedMessage[]; runs: RunSummary[]; selectedRun: RunDetail | null; events: TimelineEvent[];
   nextSeq: number; hasMore?: boolean; firstRetainedSeq?: number; hostSupportsAuxPane?: boolean; resetCursor?: boolean;
 };
@@ -46,7 +48,7 @@ let query = '';
 let autoScroll = true;
 let frame = 0;
 let timer: number | undefined;
-async function composerTool(name: string, args: Record<string, unknown>) {
+async function appTool(name: string, args: Record<string, unknown>) {
   const res = await app.callServerTool({ name, arguments: args });
   if (res.isError || !res.structuredContent) {
     const reason = res.content?.find(part => part.type === 'text');
@@ -54,11 +56,12 @@ async function composerTool(name: string, args: Record<string, unknown>) {
   }
   return res.structuredContent;
 }
+const quota = setupQuota(async () => demo ? demo.refreshQuota() : (await appTool('app_refresh_quota', {})).quota as Quota);
 const composer = setupComposer({
-  send: async args => demo ? demo.send(args) : await composerTool('app_send_message', args) as SendResult,
+  send: async args => demo ? demo.send(args) : await appTool('app_send_message', args) as SendResult,
   cancel: async id => {
     if (demo) return demo.queue.delete(id);
-    return !!(await composerTool('app_cancel_queued', { queue_id: id })).cancelled;
+    return !!(await appTool('app_cancel_queued', { queue_id: id })).cancelled;
   },
   refresh: started => {
     if (started) {
@@ -111,9 +114,9 @@ async function copyText(value: string, target?: HTMLElement) {
 }
 
 
-function fileChip(f: FileChange, cwd: string) {
+function fileChip(f: FileChange, cwd: string, card = false) {
   const supported = connected && (hostSupportsAuxPane || !!app.getHostCapabilities()?.experimental?.['com.google.antigravity/toggle-aux-pane']);
-  const chip = button('', 'file-chip', async () => {
+  const chip = button(card ? '打开' : '', card ? 'micro-btn open-file' : 'file-chip', async () => {
     if (supported) {
       try {
         const result = await app.request({
@@ -123,18 +126,38 @@ function fileChip(f: FileChange, cwd: string) {
         if (!result.isError) return;
       } catch { /* A host can withdraw the extension or reject a file URI. */ }
     }
-    await copyText(f.path);
+    await copyText(f.path, card ? chip : undefined);
   });
   chip.title = (supported ? '打开文件 ' : '复制文件路径 ') + f.path;
   chip.setAttribute('aria-label', chip.title);
+  if (card) return chip;
   const kind = /^(add|create)$/.test(f.kind) ? 'add' : f.kind === 'delete' ? 'delete' : 'update';
   chip.append(element('span', 'file-kind ' + kind, kind === 'add' ? 'A' : kind === 'delete' ? 'D' : 'M'),
     element('span', 'file-chip-path', f.path));
   return chip;
 }
 
+let exporting: { thread: string; btn: HTMLButtonElement; format: typeof buildThreadReport } | undefined;
+function requestSteps() {
+  if (demo) render();
+  else if (pendingTurn()) refresh();
+}
+function requestAllSteps() {
+  for (const view of views.values()) view.stepsRequested = true;
+  requestSteps();
+}
 function exportThread(btn: HTMLButtonElement, format = buildThreadReport) {
-  if (!current || pendingTurn()) return;
+  if (!current || exporting) return;
+  exporting = { thread: current.id, btn, format };
+  requestAllSteps();
+  controls();
+}
+function finishExport() {
+  if (!exporting) return;
+  if (!current || exporting.thread !== current.id) { exporting = undefined; return; }
+  if (pendingTurn()) return;
+  const { btn, format } = exporting;
+  exporting = undefined;
   const turns = current.turns.map(r => {
     const v = views.get(r.runId)!;
     return { run: { ...v.detail!, ...r }, events: v.timeline.events };
@@ -158,20 +181,32 @@ function controls() {
     pill.classList.toggle('active', key === filter);
     pill.setAttribute('aria-pressed', String(key === filter));
   }
-  expand.disabled = !timelines.some(t => t.count('activity'));
+  expand.disabled = !timelines.some(t => t.hasSteps);
   setText(expand, timelines.some(t => t.hasClosedSteps) || expand.disabled ? '全部展开' : '全部收起');
   $('timeline-hint').hidden = !current || (!query && filter === 'all') || timelines.some(t => t.hasMatch);
   setText($('timeline-hint'), '没有匹配的步骤。');
-  const loading = !!pendingTurn();
-  handoffButton.disabled = loading;
-  for (const view of views.values()) view.export.disabled = loading;
+  finishExport();
+  handoffButton.disabled = !!exporting;
+  for (const view of views.values()) view.export.disabled = !!exporting;
 }
 
 function pendingTurn() {
-  return current?.turns.find(r => {
+  if (!current) return;
+  const target = primary(current);
+  if (!views.get(target.runId)?.detail) return target;
+  const pending = (r: RunSummary) => {
     const v = views.get(r.runId);
-    return !v?.detail || v.hasMore || v.cursor !== r.eventCount || v.detail.status !== r.status;
-  });
+    // Servers predating threadTurns need a single detail request per missing run.
+    return !v?.detail || (v.stepsRequested && (v.hasMore || v.cursor !== r.eventCount || v.detail.status !== r.status));
+  };
+  return current.activeRuns.find(pending) || current.turns.find(pending);
+}
+
+async function loadDetail(runId: string) {
+  const result = await appTool('app_get_state', { selected_run_id: runId, detail_only: true, limit: 1 });
+  const detail = result.selectedRun as RunDetail | null;
+  if (detail?.runId !== runId) throw new Error('找不到该轮对话');
+  return detail;
 }
 
 function renderContext(thread?: Thread) {
@@ -287,39 +322,55 @@ function render(page?: Page) {
   setText(kill, stopping && stopping === target?.runId ? '中止中…' : '中止');
   setText($('stats-summary'), thread ? thread.turns.length + ' 轮 · ' + thread.workspaceName : '');
   const keep = new Set(thread?.turns.map(r => r.runId));
+  const dialogues = new Map(page?.threadTurns?.map(d => [d.runId, d]));
   for (const [id, turn] of views) if (!keep.has(id)) { turn.node.remove(); views.delete(id); }
   thread?.turns.forEach((r, i) => {
     let turn = views.get(r.runId);
     const matches = page?.selectedRun?.runId === r.runId;
     if (turn && matches && page!.resetCursor) { turn.node.remove(); views.delete(r.runId); turn = undefined; }
     if (!turn) {
-      turn = new Turn(r, { copy: copyText, file: fileChip, export: exportThread, attach, changed: controls });
+      turn = new Turn(r, { copy: copyText, file: fileChip, export: exportThread, attach,
+        changed: controls, requestSteps, loadDetail });
       views.set(r.runId, turn);
       turn.timeline.setFilter(filter, query);
     }
     if (stream.children[i] !== turn.node) stream.insertBefore(turn.node, stream.children[i] || null);
     const preview = demo?.pages.get(r.runId);
+    const dialogue = dialogues.get(r.runId);
+    if (r.status === 'running' || query || filter !== 'all' || exporting?.thread === thread.id) {
+      turn.stepsRequested = true;
+    }
+    if (dialogue && (!turn.fullDetail || turn.detail?.eventCount !== r.eventCount || turn.detail?.status !== r.status)) {
+      turn.detail = { ...dialogue, ...r, stderr: '' };
+      turn.fullDetail = false;
+    }
     let events: TimelineEvent[] = [];
     let floor = 0;
     if (preview) {
       turn.detail = preview.detail;
-      events = preview.events.filter(e => e.seq > turn.cursor);
-      turn.cursor = preview.detail.eventCount;
-      turn.hasMore = false;
+      turn.fullDetail = true;
+      if (turn.stepsRequested) {
+        events = preview.events.filter(e => e.seq > turn.cursor);
+        turn.cursor = preview.detail.eventCount;
+        turn.hasMore = false;
+      }
     } else if (matches) {
       turn.detail = page!.selectedRun!;
-      turn.cursor = page!.nextSeq;
-      turn.hasMore = !!page!.hasMore;
-      events = page!.events;
-      floor = page!.firstRetainedSeq || 0;
-      if (page!.hasMore) floor = Math.min(floor, Math.max(0, turn.cursor - 1999));
+      turn.fullDetail = true;
+      if (turn.stepsRequested) {
+        turn.cursor = page!.nextSeq;
+        turn.hasMore = !!page!.hasMore;
+        events = page!.events;
+        floor = page!.firstRetainedSeq || 0;
+        if (page!.hasMore) floor = Math.min(floor, Math.max(0, turn.cursor - 1999));
+      }
     }
     turn.update(r, i, thread.turns.length, target?.runId === r.runId, connected && !!app.getHostCapabilities()?.updateModelContext, events, floor);
   });
   controls();
   tick();
   syncClock();
-  if (page?.events.length && autoScroll && !frame && target?.status === 'running') {
+  if (selectedPage && autoScroll && !frame && target?.status === 'running') {
     frame = requestAnimationFrame(() => {
       frame = 0;
       if (autoScroll) viewport.scrollTop = viewport.scrollHeight;
@@ -337,11 +388,15 @@ function selectRun(id: string, pin: boolean) {
   autoScroll = true;
   $('active-bar').hidden = true;
   render();
-  if (demo) viewport.scrollTop = 0;
+  if (demo) {
+    const live = current?.active && views.get(current.active.runId);
+    viewport.scrollTop = live ? live.node.offsetTop - stream.offsetTop : 0;
+  }
   else refresh();
 }
 
 function applyPage(page: Page) {
+  quota.render(page.quota);
   runs = page.runs;
   nav.load(runs);
   const newest = nav.visible.find(t => t.active);
@@ -352,8 +407,7 @@ function applyPage(page: Page) {
   selectedId = current ? primary(current).runId : null;
   hostSupportsAuxPane = !!page.hostSupportsAuxPane;
   render(page);
-  // PollLoop drains unfinished historical pages immediately. Only the primary
-  // turn gets a held read; other live turns reconcile from the fresh summaries.
+  // A collapsed historical turn can have thousands of unseen events.
   page.hasMore = !!pendingTurn();
   setText($('conn-state'), newest ? '实时同步中' : '已连接 · 待机');
 }
@@ -364,8 +418,11 @@ const poll = new PollLoop({
     const pending = pendingTurn();
     const id = pending?.runId || selectedId;
     const view = id && views.get(id);
+    const detailOnly = !view?.stepsRequested;
     const res = await app.callServerTool({ name: 'app_get_state', arguments: {
-      selected_run_id: id || undefined, workspace_key: nav.workspaceKey || undefined, after_seq: view?.cursor || 0, limit: 200,
+      selected_run_id: id || undefined, workspace_key: nav.workspaceKey || undefined, limit: 200,
+      after_seq: (detailOnly ? view?.detail?.eventCount : view?.cursor) || 0,
+      ...(detailOnly && { detail_only: true }),
       wait_ms: pending ? 0 : wait, known_run_count: runs.length, known_status: view?.detail?.status,
     } }, { signal });
     if (res.isError || !res.structuredContent) throw new Error('无法获取对话');
@@ -451,12 +508,14 @@ $('btn-clear-compact').addEventListener('click', clearFinished);
 function refilter() {
   query = search.value.trim().toLowerCase();
   for (const turn of views.values()) turn.timeline.setFilter(filter, query);
+  if (query || filter !== 'all') requestAllSteps();
   controls();
 }
 for (const pill of filters) pill.addEventListener('click', () => { filter = pill.dataset.filter!; refilter(); });
 expand.addEventListener('click', () => {
   const open = [...views.values()].some(v => v.timeline.hasClosedSteps);
   for (const turn of views.values()) turn.timeline.expandAll(open);
+  if (open) requestAllSteps();
   controls();
 });
 function showSearch(open: boolean) {
@@ -490,6 +549,7 @@ $('btn-jump-live').addEventListener('click', () => {
 
 function loadDemoMode() {
   demo = demoHistory();
+  quota.render(demo.quota);
   document.documentElement.dataset.theme = new URLSearchParams(location.search).get('theme') === 'dark' ? 'dark' : 'light';
   setText($('conn-state'), '本地预览');
   runs = Array.from(demo.pages.values(), p => p.detail);

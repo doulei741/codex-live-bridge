@@ -9,10 +9,18 @@ function inlineMarkdown(escaped) {
     code === undefined ? '<strong>' + bold + '</strong>' : '<code>' + code + '</code>');
 }
 
+function tableCells(line) {
+  const cells = line.trim().split(/(?<!\\)\|/);
+  if (!cells[0]) cells.shift();
+  if (!cells.at(-1)) cells.pop();
+  return cells.map(cell => cell.trim().replace(/\\\|/g, '|'));
+}
+
 function renderMarkdown(raw) {
   const lines = escapeHtml(raw).replace(/\r\n?/g, '\n').split('\n');
   const html = [];
   let list = '';
+  let cellBudget = 4096;
   function endList() {
     if (list) html.push('</' + list + '>');
     list = '';
@@ -42,6 +50,47 @@ function renderMarkdown(raw) {
         '</span><button class="micro-btn" data-copy-code type="button">复制代码</button></div><pre><code>' +
         code.join('\n') + '</code></pre></div>');
       continue;
+    }
+    if (/^\s*&gt;/.test(line)) {
+      html.push('<blockquote>');
+      do {
+        html.push('<p>' + inlineMarkdown(lines[i].replace(/^\s*&gt; ?/, '')) + '</p>');
+      } while (/^\s*&gt;/.test(lines[i + 1]) && ++i);
+      html.push('</blockquote>');
+      continue;
+    }
+    if (/^\s*-{3,}\s*$/.test(line)) {
+      html.push('<hr>');
+      continue;
+    }
+    if (cellBudget && line.includes('|') && lines[i + 1]?.includes('|')) {
+      const separators = tableCells(lines[i + 1]);
+      if (separators.length && separators.length <= cellBudget && separators.every(s => /^:?-+:?$/.test(s))) {
+        const headers = tableCells(line);
+        if (headers.length === separators.length) {
+          // Alignment is selected from constants. All cell contents were escaped above.
+          const align = separators.map(s => s.endsWith(':')
+            ? s.startsWith(':') ? ' align="center"' : ' align="right"' : '');
+          const row = (cells, tag) => {
+            cellBudget -= headers.length;
+            html.push('<tr>');
+            for (let j = 0; j < headers.length; j++) {
+              html.push('<' + tag + align[j] + '>' + inlineMarkdown(cells[j] || '') + '</' + tag + '>');
+            }
+            html.push('</tr>');
+          };
+          html.push('<div class="md-table-wrap"><table><thead>');
+          row(headers, 'th');
+          html.push('</thead><tbody>');
+          i++;
+          while (cellBudget >= headers.length && lines[i + 1]?.includes('|') &&
+                 !/^\s*(?:\x60{3}|~{3}|&gt;|#)/.test(lines[i + 1])) {
+            row(tableCells(lines[++i]), 'td');
+          }
+          html.push('</tbody></table></div>');
+          continue;
+        }
+      }
     }
     const heading = /^(#{1,6})\s+(.+)$/.exec(line);
     if (heading) {

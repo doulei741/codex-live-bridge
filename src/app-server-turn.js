@@ -75,9 +75,67 @@ function itemStream(emit) {
   return { item, delta, close };
 }
 
+// A refresh can arrive as soon as the process is in activeRuns, even before
+// initialize returns. Queue it behind initialized and keep it out of turn events.
+function createAccountChannel(stdin, onRateLimits, nextId) {
+  let ready = false;
+  let pending;
+
+  function write(message) {
+    stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
+  }
+  function initialize(version = '2.2.0') {
+    write({ id: 1, method: 'initialize', params: { clientInfo: { name: 'codex-bridge', version } } });
+  }
+  function sendRead() {
+    if (!ready || !pending) return;
+    try {
+      write({ id: pending.id, method: 'account/rateLimits/read', params: { excludeResetCreditDetails: true } });
+    } catch (error) { close(error); }
+  }
+  function initialized() {
+    write({ method: 'initialized', params: {} });
+    ready = true;
+    sendRead();
+  }
+  function read(timeoutMs) {
+    if (pending) return pending.promise;
+    const id = nextId();
+    const promise = new Promise((resolve, reject) => {
+      const timer = setTimeout(() => close(new Error('account/rateLimits/read timed out')), timeoutMs);
+      pending = { id, resolve, reject, timer };
+    });
+    pending.promise = promise;
+    sendRead();
+    return promise;
+  }
+  function close(error) {
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    pending.reject(error || new Error('App-server closed before account/rateLimits/read completed'));
+    pending = null;
+  }
+  function handle(msg) {
+    if (msg.method === 'account/rateLimits/updated') {
+      if (msg.params?.rateLimits) onRateLimits?.(msg.params.rateLimits, 'app_server');
+      return true;
+    }
+    if (msg.method || !pending || msg.id !== pending.id) return false;
+    if (msg.error || !msg.result?.rateLimits) {
+      close(new Error(msg.error?.message || 'Invalid account/rateLimits/read response'));
+    } else {
+      clearTimeout(pending.timer);
+      pending.resolve(msg.result.rateLimits);
+      pending = null;
+    }
+    return true;
+  }
+  return { initialize, initialized, read, handle, close, write };
+}
+
 // One app-server process owns one turn. Handle acknowledgements synchronously
 // because turn/completed can arrive in the very same stdout chunk as a steer.
-function createAppServerTurn({ runStore, run, stdin, finish, previousContext }) {
+function createAppServerTurn({ runStore, run, stdin, finish, previousContext, onRateLimits }) {
   const { runId, cwd, model, reasoningEffort, serviceTier, sandbox, resumedFromThreadId, prompt } = run;
   const profile = { cwd, model, serviceTier, approvalPolicy: 'never' };
   const emit = event => runStore.addEvent(runId, event);
@@ -88,12 +146,8 @@ function createAppServerTurn({ runStore, run, stdin, finish, previousContext }) 
   let step = 1;
   let compactedAt;
 
-  function write(message) {
-    stdin.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
-  }
-  function start() {
-    write({ id: 1, method: 'initialize', params: { clientInfo: { name: 'codex-bridge', version: '2.2.0' } } });
-  }
+  const account = createAccountChannel(stdin, onRateLimits, () => nextId++);
+  const { write } = account;
   function activate(id) {
     if (!id || activeTurnId) return;
     activeTurnId = id;
@@ -106,7 +160,7 @@ function createAppServerTurn({ runStore, run, stdin, finish, previousContext }) 
     if (error || !result) return finish('failed', null, error?.message || 'Invalid app-server response');
     step++;
     if (id === 1) {
-      write({ method: 'initialized', params: {} });
+      account.initialized();
       write(resumedFromThreadId
         ? { id: 2, method: 'thread/resume', params: { ...profile, sandbox, threadId: resumedFromThreadId, excludeTurns: true } }
         : { id: 2, method: 'thread/start', params: { ...profile, sandbox, ephemeral: !!run.ephemeral } });
@@ -145,6 +199,7 @@ function createAppServerTurn({ runStore, run, stdin, finish, previousContext }) 
     let msg;
     try { msg = JSON.parse(line); } catch { return emit(systemLog(line)); }
     if (!msg || typeof msg !== 'object') return;
+    if (account.handle(msg)) return;
     if (!msg.method) return response(msg);
     if (msg.id != null) {
       return write({ id: msg.id, error: { code: -32601, message: 'Interactive requests disabled under approvalPolicy=never' } });
@@ -204,10 +259,11 @@ function createAppServerTurn({ runStore, run, stdin, finish, previousContext }) 
     if (activeTurnId) write({ id: nextId++, method: 'turn/interrupt', params: { threadId, turnId: activeTurnId } });
   }
   function close() {
+    account.close();
     items.close();
     for (const reply of pending.values()) reply(new Error('Turn ended before steering was acknowledged'));
   }
-  return { start, onLine, steer, interrupt, close, canSteer: () => !!activeTurnId };
+  return { start: account.initialize, readRateLimits: account.read, onLine, steer, interrupt, close, canSteer: () => !!activeTurnId };
 }
 
-module.exports = { createAppServerTurn };
+module.exports = { createAppServerTurn, createAccountChannel };

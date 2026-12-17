@@ -32,6 +32,7 @@ export class Navigation {
   private collapsed = new Set<string>();
   private sidebarKey = '';
   private sidebar = document.getElementById('sidebar-list')!;
+  private folder = document.querySelector<HTMLTemplateElement>('#folder-icon')!.content;
   private strip = document.getElementById('active-runs-strip')!;
   private active = document.getElementById('active-runs-list')!;
   private select = document.getElementById('run-select') as HTMLSelectElement;
@@ -113,7 +114,7 @@ export class Navigation {
         });
         const label = element('summary', 'workspace-name');
         label.title = group.cwd;
-        label.append(element('span', '', group.name), element('span', 'group-count', String(group.threads.length)));
+        label.append(this.folder.cloneNode(true), element('span', 'workspace-label', group.name), element('span', 'group-count', String(group.threads.length)));
         if (this.overrides.workspaces.includes(group.key)) label.append(overrideDot());
         section.append(label);
         const options = element('optgroup');
@@ -172,6 +173,7 @@ export class Navigation {
     const opt = new Option(thread.title + ' · ' + thread.turns.length + ' 轮' + (pinned ? ' · ' + thread.workspaceName : '') + ' · ' + config, run.runId);
     options.append(opt);
     const row = button('', 'sidebar-item', () => this.selectRun(run.runId));
+    row.title = thread.title + '\n' + config;
     row.setAttribute('aria-current', String(thread.id === this.selected?.id));
     const top = element('span', 'sidebar-item-top');
     const pill = element('span', 'context-pill');

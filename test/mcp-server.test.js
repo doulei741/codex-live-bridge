@@ -57,6 +57,9 @@ test('MCP server exposes Antigravity MCP App resources, entrypoints, live stream
       ],
     );
     assert.deepEqual(byName.get('app_get_state')._meta.ui.visibility, ['app']);
+    assert.deepEqual(byName.get('app_refresh_quota')._meta.ui.visibility, ['app']);
+    assert.deepEqual(byName.get('app_refresh_quota').inputSchema, { type: 'object', properties: {} });
+    assert.equal(byName.get('app_get_state').inputSchema.properties.detail_only.type, 'boolean');
     assert.equal(byName.get('app_get_state').inputSchema.properties.wait_ms.default, 0);
     assert.deepEqual(byName.get('app_compact_thread')._meta.ui.visibility, ['app']);
     assert.equal(byName.get('codex_compact').inputSchema.properties.wait_timeout_ms.default, 120000);
@@ -183,6 +186,67 @@ test('MCP server exposes Antigravity MCP App resources, entrypoints, live stream
 });
 
 const call = (store, name, args, client) => dispatch(store, 'tools/call', { name, arguments: args }, client);
+
+test('app_get_state returns the entire selected dialogue without paging history or mixing workspaces', async () => {
+  const store = new RunStore();
+  const ids = [];
+  for (let i = 0; i < 20; i++) {
+    const run = store.createRun({ title: 'Task', prompt: 'Prompt ' + i, cwd: 'E:\\App', model: 'fixture',
+      conversationId: i === 19 ? null : 'host', threadId: 'cli-' + i, resumedFromThreadId: i === 19 ? 'cli-18' : null });
+    ids.push(run.runId);
+    for (let j = 0; j < 500; j++) store.addEvent(run.runId, {
+      kind: 'command', status: 'completed', data: { command: 'npm test', output: 'verbose output' },
+    });
+    store.recordSteer(run.runId, 'Note ' + i);
+    store.addEvent(run.runId, { kind: 'file_change', data: { changes: [{ kind: 'add', path: 'file-' + i }] } });
+    store.finishRun(run.runId, { status: 'completed', finalOutput: 'Reply ' + i });
+  }
+  store.createRun({ title: 'Other', cwd: 'E:\\Other', conversationId: 'host', prompt: 'unrelated' });
+  const args = { selected_run_id: ids.at(-1), detail_only: true };
+  const state = (await call(store, 'app_get_state', args)).structuredContent;
+  assert.equal(state.events.length, 0);
+  assert.equal(state.nextSeq, 0);
+  assert.equal(state.threadTurns.length, 20);
+  assert.ok(Buffer.byteLength(JSON.stringify(state.threadTurns)) <= 220 * 1024);
+  assert.doesNotMatch(JSON.stringify(state.threadTurns), /verbose output|unrelated/);
+  for (const [i, id] of ids.entries()) {
+    const turn = state.threadTurns.find(d => d.runId === id);
+    assert.equal(turn.prompt, 'Prompt ' + i);
+    assert.equal(turn.finalOutput, 'Reply ' + i);
+    assert.equal(turn.steeredMessages[0].text, 'Note ' + i);
+    assert.equal(turn.filesChanged[0].path, 'file-' + i);
+    assert.equal(turn.commandCount, 500);
+  }
+  const events = (await call(store, 'app_get_state', { selected_run_id: ids[0], after_seq: 1, limit: 200 })).structuredContent;
+  assert.equal(events.events.length, 200);
+  assert.equal(events.events[0].data.output, 'verbose output');
+  assert.equal(events.hasMore, true);
+});
+
+test('state seeds quota from rollout once and manual refresh is single-flight and throttled', async t => {
+  const { store, invoke } = composerFixture(t);
+  const now = new Date();
+  const home = process.env.CODEX_HOME;
+  const sessions = path.join(home, 'sessions', String(now.getFullYear()), String(now.getMonth() + 1).padStart(2, '0'),
+    String(now.getDate()).padStart(2, '0'));
+  fs.mkdirSync(sessions, { recursive: true });
+  const token = { type: 'event_msg', timestamp: now.toISOString(), payload: {
+    type: 'token_count', rate_limits: { plan_type: 'pro', primary: { used_percent: 23, window_minutes: 300 } },
+  } };
+  fs.writeFileSync(path.join(sessions, 'rollout-fixture.jsonl'), JSON.stringify(token) + '\n', { flag: 'wx' });
+  const state = await invoke('app_get_state', {});
+  assert.equal(state.quota.primary.remainingPercent, 77);
+  assert.equal(state.quota.source, 'rollout');
+  assert.deepEqual(state.threadTurns, []);
+  assert.equal(fs.existsSync(path.join(home, 'requests.jsonl')), false);
+  const results = await Promise.all(Array.from({ length: 6 }, () => invoke('app_refresh_quota', {})));
+  assert.ok(results.every(r => r.quota.primary.remainingPercent === 84));
+  assert.equal((await invoke('app_refresh_quota', {})).throttled, true);
+  assert.equal((await invoke('app_get_state', {})).quota.planType, 'pro');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(store.dataDir, 'quota.json'))).primary.usedPercent, 16);
+  const requests = fs.readFileSync(path.join(home, 'requests.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  assert.deepEqual(requests.map(r => r.method), ['initialize', 'initialized', 'account/rateLimits/read']);
+});
 
 function compactFixture(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-mcp-context-'));

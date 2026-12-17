@@ -8,6 +8,7 @@ const { truncateText, messageData, TEXT_LIMIT } = require('./event-parser');
 const { externalRunId } = require('./run-store');
 const { normalizeServiceTier, resolveModelContextWindow, readAvailableModels } = require('./settings-store');
 const { computeContextTelemetry } = require('./usage');
+const { normalizeRateLimits } = require('./quota-store');
 
 const CHUNK = 64 * 1024;
 const SCAN_BUDGET = 8 * 1024 * 1024;
@@ -17,6 +18,40 @@ const MAX_LINE = 16 * 1024 * 1024;
 function dayDirectory(root, date) {
   return path.join(root, String(date.getFullYear()), String(date.getMonth() + 1).padStart(2, '0'),
     String(date.getDate()).padStart(2, '0'));
+}
+
+function recentDirectories(root, now) {
+  const yesterday = new Date(now);
+  yesterday.setDate(yesterday.getDate() - 1);
+  return [dayDirectory(root, new Date(now)), dayDirectory(root, yesterday)];
+}
+
+function rolloutFiles(dirs) {
+  const files = new Set();
+  for (const dir of dirs) {
+    try {
+      for (const name of fs.readdirSync(dir)) {
+        if (/^rollout-.*\.jsonl$/i.test(name)) files.add(path.join(dir, name));
+      }
+    } catch { /* Missing/locked date directories are retried on the next scan. */ }
+  }
+  return files;
+}
+
+// Current writers take priority over yesterday's backlog. A resumed rollout
+// can be newer than its filename suggests.
+function newestFirst(files, seen) {
+  const entries = [];
+  for (const file of files) {
+    try {
+      const stat = fs.lstatSync(file);
+      if (stat.isFile()) {
+        entries.push([file, stat]);
+        seen?.add(file);
+      }
+    } catch { /* Rotated while listing. */ }
+  }
+  return entries.sort((a, b) => b[1].mtimeMs - a[1].mtimeMs);
 }
 
 // Codex takes an exclusive byte-range lock. A crashed writer may leave an empty,
@@ -213,6 +248,9 @@ function applyRecord(state, record, mtime) {
       exitCode: null, usage: null, context: null, prompt: '', finalOutput: '', stderr: '', error: null };
     return true;
   }
+  if (record.type === 'event_msg' && p.type === 'token_count' && p.rate_limits) {
+    state.onRateLimits?.(p.rate_limits, 'rollout', ts);
+  }
   if (state.bridgeTelemetryOnly) return observeContext(state, record.type, p, ts);
   const run = state.run;
   if (!run) return false;
@@ -327,6 +365,44 @@ function readTail(file, state, stat, budget, buffer, apply = applyRecord) {
   return state.offset - start;
 }
 
+// Cold start only. Inspect bounded tails even if the latest file has no quota yet.
+function readLatestRolloutQuota({ codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex'),
+  now = Date.now } = {}) {
+  const root = path.join(codexHome, 'sessions');
+  const dirs = recentDirectories(root, typeof now === 'function' ? now() : now);
+  const entries = newestFirst(rolloutFiles(dirs));
+  let buffer;
+  for (const [file, { size, mtimeMs }] of entries.slice(0, 3)) {
+    if (!size) continue;
+    let fd;
+    try {
+      fd = fs.openSync(file, 'r');
+      buffer ??= Buffer.allocUnsafe(CHUNK);
+      const length = Math.min(size, CHUNK);
+      const count = fs.readSync(fd, buffer, 0, length, size - length);
+      // Decode only matching records, never an entire command transcript.
+      const tail = buffer.subarray(0, count);
+      let end = tail.length;
+      while (end > 0) {
+        const at = tail.lastIndexOf('"rate_limits"', end - 1);
+        if (at < 0) break;
+        const start = tail.lastIndexOf(10, at) + 1;
+        const newline = tail.indexOf(10, at);
+        const record = parseRecord(tail.toString('utf8', start, newline < 0 ? end : newline), true);
+        end = start - 1;
+        if (record?.type !== 'event_msg' || record.payload?.type !== 'token_count') continue;
+        const timestamp = Date.parse(record.timestamp);
+        const quota = normalizeRateLimits(record.payload.rate_limits, {
+          updatedAt: Number.isFinite(timestamp) ? timestamp : mtimeMs,
+        });
+        if (quota) return quota;
+      }
+    } catch { /* Try the next candidate if a file disappears. */ }
+    finally { if (fd !== undefined) fs.closeSync(fd); }
+  }
+  return null;
+}
+
 const recentReads = new Map();
 function readThreadRolloutContext(threadId, { codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex'),
   model, availableModels, now = Date.now } = {}) {
@@ -397,10 +473,11 @@ function restoreHistory(state) {
 
 class ExternalSessionWatcher {
   constructor({ store, codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex'),
-    intervalMs = 1000, idleIntervalMs = 15_000, staleMs = 600_000, now = Date.now, availableModels }) {
+    intervalMs = 1000, idleIntervalMs = 15_000, staleMs = 600_000, now = Date.now, availableModels, onRateLimits }) {
     this.store = store;
     this.codexHome = codexHome;
     this.availableModels = availableModels;
+    this.onRateLimits = onRateLimits;
     this.root = path.join(codexHome, 'sessions');
     this.intervalMs = intervalMs;
     this.idleIntervalMs = idleIntervalMs;
@@ -486,6 +563,7 @@ class ExternalSessionWatcher {
     if (!state || state.replay || stat.ino !== state.ino || stat.size < state.offset) {
       if (state?.published && !state.replay) this.store.removeExternal(state.run.runId);
       state = { store: this.store, codexHome: this.codexHome, availableModels: this.availableModels,
+        onRateLimits: this.onRateLimits,
         ino: stat.ino, offset: 0, decoder: new StringDecoder('utf8'), partial: '', events: [] };
       this.files.set(file, state);
     }
@@ -515,17 +593,10 @@ class ExternalSessionWatcher {
   scan() {
     if (this.closed) return;
     const now = this.now();
-    const yesterday = new Date(now);
-    yesterday.setDate(yesterday.getDate() - 1);
-    const dirs = [dayDirectory(this.root, new Date(now)), dayDirectory(this.root, yesterday)];
+    const dirs = recentDirectories(this.root, now);
     const watched = new Set();
-    const files = new Set();
+    const files = rolloutFiles(dirs);
     for (const dir of dirs) {
-      try {
-        for (const name of fs.readdirSync(dir)) {
-          if (/^rollout-.*\.jsonl$/i.test(name)) files.add(path.join(dir, name));
-        }
-      } catch { /* Missing/locked date directories are retried on the next poll. */ }
       // Before today's directory exists, watch its nearest available ancestor
       // so the first run after midnight can wake an idle monitor promptly.
       if (this.timer) {
@@ -547,21 +618,9 @@ class ExternalSessionWatcher {
       if (state.published && state.run.status === 'running' && !state.stale) files.add(file);
       else this.files.delete(file);
     }
-    const entries = [];
     const entriesSeen = new Set();
-    for (const file of files) {
-      try {
-        const stat = fs.lstatSync(file);
-        if (stat.isFile()) {
-          entries.push([file, stat]);
-          entriesSeen.add(file);
-        }
-      } catch { /* Rotated while listing. */ }
-    }
-    // Current writers take priority over yesterday's backlog. Bound synchronous I/O per pass.
-    entries.sort((a, b) => b[1].mtimeMs - a[1].mtimeMs);
     let budget = SCAN_BUDGET;
-    for (const [file, stat] of entries) {
+    for (const [file, stat] of newestFirst(files, entriesSeen)) {
       budget -= this.scanFile(file, stat, budget, now);
     }
     // A missing rollout cannot keep its last running snapshot alive indefinitely.
@@ -593,4 +652,4 @@ class ExternalSessionWatcher {
   }
 }
 
-module.exports = { ExternalSessionWatcher, writerIsActive, readThreadRolloutContext };
+module.exports = { ExternalSessionWatcher, writerIsActive, readThreadRolloutContext, readLatestRolloutQuota };

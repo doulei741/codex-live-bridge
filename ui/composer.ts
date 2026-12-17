@@ -18,6 +18,7 @@ export function setupComposer(actions: {
   const status = document.getElementById('composer-status')!;
   const group = document.getElementById('composer-delivery')!;
   const send = document.querySelector<HTMLButtonElement>('#btn-send')!;
+  const sendLabel = send.querySelector('span')!;
   const strip = document.getElementById('composer-queue')!;
   const pills = group.querySelectorAll<HTMLButtonElement>('[data-delivery]');
   const drafts = new Map<string, string>();
@@ -40,7 +41,7 @@ export function setupComposer(actions: {
     const live = run?.status === 'running';
     const blocked = live && (run.externalReadOnly || run.source === 'external');
     input.disabled = !!blocked;
-    input.placeholder = blocked ? '外部 CLI 或其他窗口执行中，完成后可继续输入' : placeholder;
+    input.placeholder = blocked ? run.source === 'external' ? '外部 CLI 执行中…' : '其他窗口执行中…' : placeholder;
     group.hidden = !live || blocked || !run.canSteer;
     delivery = !live || blocked ? 'auto' : group.hidden || preferQueue ? 'queue' : 'steer';
     for (const pill of pills) pill.setAttribute('aria-pressed', String(pill.dataset.delivery === delivery));
@@ -48,7 +49,11 @@ export function setupComposer(actions: {
     setText(hint, live ? blocked ? '外部执行中' : group.hidden ? '当前轮次结束后自动发送' : '运行中'
       : run && !run.ephemeral ? '续接当前会话 · ' + (model || run.model)
       : '新建对话 · ' + ((run?.cwd || workspace).split(/[\\/]/).filter(Boolean).at(-1) || '当前工作区'));
-    setText(send, busy ? '发送中…' : delivery === 'steer' ? '实时发送' : delivery === 'queue' ? '加入队列' : '发送');
+    const label = busy ? '发送中…' : delivery === 'steer' ? '实时发送' : delivery === 'queue' ? '加入队列' : '发送';
+    if (send.title !== label) {
+      setText(sendLabel, label);
+      send.title = label;
+    }
     send.disabled = busy || input.disabled || !input.value.trim();
   }
 

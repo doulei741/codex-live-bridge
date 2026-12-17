@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { readLocalCodexConfig, startCodexRun, startCodexCompact, killRun, resolveCodexBinary, terminateChild,
-  resolveExecutionConfig, canSteerRun, steerRun } = require('../src/codex-runner');
+  resolveExecutionConfig, canSteerRun, steerRun, fetchAccountRateLimits } = require('../src/codex-runner');
 const { RunStore } = require('../src/run-store');
 const { createFakeCodexFixture } = require('./helpers/stdio.cjs');
 
@@ -29,6 +29,45 @@ async function waitUntil(check) {
     await new Promise(resolve => setTimeout(resolve, 20));
   }
 }
+
+test('quota refresh waits for initialization, reuses live stdio and keeps steering independent', async t => {
+  const opts = appFixture(t);
+  const rateLimits = { primary: { usedPercent: 10 } };
+  fs.writeFileSync(path.join(opts.cwd, 'mock-app-server.json'), JSON.stringify({ rateLimits }));
+  const updates = [];
+  const { runId } = startCodexRun({ ...opts, prompt: 'HOLD quota', onRateLimits: (...args) => updates.push(args) });
+  const refresh = () => fetchAccountRateLimits({ spawnImpl: () => assert.fail('spawned during an active turn') });
+  const [a, b] = await Promise.all([refresh(), refresh()]);
+  assert.equal(a.primary.usedPercent, 16);
+  assert.deepEqual(b, a);
+  await waitUntil(() => canSteerRun(runId));
+  assert.deepEqual(updates, [[rateLimits, 'app_server']]);
+  assert.equal(opts.requests().filter(m => m.method === 'account/rateLimits/read').length, 1);
+  const [quota, steer] = await Promise.all([refresh(), steerRun(runId, 'finish')]);
+  assert.deepEqual(quota, a);
+  assert.ok(steer.steered);
+  assert.equal((await opts.runStore.waitForRun(runId, 5000)).run.status, 'completed');
+  assert.equal(opts.requests().filter(m => m.method === 'initialize').length, 1);
+});
+
+test('manual quota refresh without a run performs only the account handshake and times out cleanly', async t => {
+  const opts = appFixture(t);
+  const quota = await fetchAccountRateLimits(opts);
+  assert.equal(quota.planType, 'pro');
+  assert.deepEqual(opts.requests().map(m => m.method), ['initialize', 'initialized', 'account/rateLimits/read']);
+  await assert.rejects(fetchAccountRateLimits({ ...opts, timeoutMs: 1 }), /timed out/);
+});
+
+test('quota rejection does not fail a running turn or consume its subsequent responses', async t => {
+  const opts = appFixture(t);
+  fs.writeFileSync(path.join(opts.cwd, 'mock-app-server.json'), JSON.stringify({ failId: 4 }));
+  const { runId } = startCodexRun({ ...opts, prompt: 'HOLD quota rejection' });
+  await waitUntil(() => canSteerRun(runId));
+  await assert.rejects(fetchAccountRateLimits(opts), /Rejected account\/rateLimits\/read/);
+  assert.equal((await fetchAccountRateLimits(opts)).primary.usedPercent, 16);
+  assert.ok((await steerRun(runId, 'finish')).steered);
+  assert.equal((await opts.runStore.waitForRun(runId, 5000)).run.status, 'completed');
+});
 
 test('app-server streams bounded item updates and telemetry, steers once and resumes with the scoped profile', async t => {
   const opts = appFixture(t);
@@ -206,6 +245,18 @@ test('policy provenance includes only applied plugin fields and preserves reques
     modelScope: 'workspace', effortScope: 'conversation', serviceTierScope: 'global', settingsScope: 'conversation',
     ...requested, capabilityClampedFrom: 'ultra', serviceTierClampedFrom: 'ultrafast',
   });
+});
+
+test('quota refresh reuses compaction stdio without making the run steerable', async t => {
+  const rateLimits = { planType: 'plus', primary: { usedPercent: 32 } };
+  const opts = compactFixture(t, { rateLimits });
+  const updates = [];
+  const { runId } = startCodexCompact({ ...opts, onRateLimits: (...args) => updates.push(args) });
+  assert.equal(canSteerRun(runId), false);
+  const result = await fetchAccountRateLimits({ spawnImpl: () => assert.fail('spawned during compaction') });
+  assert.deepEqual(result, rateLimits);
+  assert.deepEqual(updates, [[rateLimits, 'app_server']]);
+  assert.equal((await opts.runStore.waitForRun(runId, 5000)).run.status, 'completed');
 });
 
 test('native compaction applies the scoped policy to the persistent profile before thread/resume', async t => {

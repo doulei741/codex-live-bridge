@@ -68,12 +68,12 @@ Native Codex runs use `codex app-server` over stdio. Set `CODEX_BRIDGE_TRANSPORT
 
 默认通过 `codex app-server` 的 `turn/steer` 实时插话。旧版 CLI 可设置 `CODEX_BRIDGE_TRANSPORT=exec`。面板通过 `app_send_message` 发送，通过 `app_cancel_queued` 取消排队。Gemini 等待或查询进度时能看到实时指令，下次派发时能看到同一线程或工作区内同一对话的直接操作摘要。
 
-## Dialogue controls · 面板操作
+## Dialogue controls & live quota · 面板体验与实时额度
 
-- Short prompts appear in full. Long prompts display six complete lines and an expansion control. The rail opens while a turn runs. Click a completed rail to review commands, reasoning and changed files.
-- 按 `/` 搜索执行记录与消息，`Esc` 退出搜索。按 `j`、`k` 切换对话。筛选器显示命令、对话、改动与错误的条数。向上翻阅时，可从实时步骤栏跳回最新位置。
-- **复制指令** copies that turn’s prompt. **复制 resume** copies its resume command. **导出 Markdown** copies the entire loaded conversation, including commands, output and replies.
-- 宿主支持时，点击文件可在 Antigravity 中打开，**附加到对话** 可将本轮摘要传给下一次 Gemini 对话。外部或其他窗口拥有的任务会显示只读状态。
+- **ChatGPT / Codex Desktop layout**: Each turn shows a right-aligned **Gemini / 你** prompt bubble and a left-aligned **GPT · Codex** Markdown reply (with headings, lists, blockquotes, horizontal rules, copyable fenced code, and GFM tables) plus an **已编辑 N 个文件** card.
+- **Instant all-turn hydration & lazy steps**: Opening a multi-turn thread loads every turn’s prompt, reply, edited files, and steered messages immediately in one snapshot (`threadTurns`). Execution steps stay collapsed as a compact `思考中 / 思考了 Xs` pill by default and stream/load lazily only when expanded, searched, filtered, or exported—keeping browser memory low even on long sessions.
+- **Real-time quota (`剩余额度`)**: Click the top-bar **额度 XX%** ring pill to inspect remaining quota windows (`5 小时窗口`, `7 天周额度`), exact reset countdowns, and credits. Updates piggyback on live `app-server` notifications (`account/rateLimits/updated`) and local rollout `token_count.rate_limits` with zero background polling; click **刷新额度** (`app_refresh_quota`) to fetch a fresh snapshot on demand.
+- 按 `/` 搜索执行记录与消息，`Esc` 退出搜索。按 `j`、`k` 切换对话。点击 **复制回复 / 复制 / 复制 resume / 导出 Markdown / 附加到对话** 或点击文件卡片的 **打开** 即可在 Antigravity 中查看改动。
 
 ## Reuse, compaction and handoff · 续接、压缩与交接
 

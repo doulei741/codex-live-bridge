@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { once, EventEmitter } = require('node:events');
-const { ExternalSessionWatcher, writerIsActive, readThreadRolloutContext } = require('../src/external-session-watcher');
+const { ExternalSessionWatcher, writerIsActive, readThreadRolloutContext, readLatestRolloutQuota } = require('../src/external-session-watcher');
 const { RunStore } = require('../src/run-store');
 
 const start = new Date(2026, 11, 7, 12).getTime();
@@ -19,7 +19,7 @@ const begin = (trigger = 'exec') => event('task_started', { turn_attribution: { 
 
 // A byte-addressed rollout fixture lets tests split an append inside a UTF-8
 // character, advance file time independently, and inspect every actual read range.
-function fixture(t) {
+function fixture(t, onRateLimits) {
   const codexHome = path.join(os.tmpdir(), 'virtual-codex-home');
   const today = path.join(codexHome, 'sessions', '2026', '12', '07');
   const yesterday = path.join(today, '..', '06');
@@ -57,7 +57,7 @@ function fixture(t) {
   });
   t.mock.method(fs, 'closeSync', descriptor => assert.ok(handles.delete(descriptor)));
   const store = new RunStore();
-  const watcher = new ExternalSessionWatcher({ store, codexHome, now: () => clock });
+  const watcher = new ExternalSessionWatcher({ store, codexHome, now: () => clock, onRateLimits });
   t.after(() => { watcher.close(); assert.equal(handles.size, 0); });
   function write(name, source, dir = today) {
     const file = path.join(dir, 'rollout-' + name + '.jsonl');
@@ -72,6 +72,43 @@ function fixture(t) {
   return { store, watcher, write, append, files, reads, handles, today, yesterday,
     setTime(value) { clock = value; }, setLock(held) { lockHeld = held; } };
 }
+
+test('forwards rate limits once for external sessions and bridge telemetry without token usage', t => {
+  const samples = [];
+  const f = fixture(t, (...args) => samples.push(args));
+  const owned = f.store.createRun({ threadId: 'owned', mode: 'exec' });
+  const limits = { primary: { used_percent: 15 } };
+  const token = ms => event('token_count', { info: null, rate_limits: limits }, ms);
+  const external = f.write('other', meta('other') + begin() + token(20));
+  f.write('owned', meta('owned') + begin() + token(30));
+  f.watcher.scan();
+  f.append(external, event('token_count', { rate_limits: null }));
+  f.watcher.scan();
+  assert.deepEqual(samples, [[limits, 'rollout', start + 20], [limits, 'rollout', start + 30]]);
+  assert.equal(f.store.getEvents(owned.runId).events.length, 1);
+  assert.equal(f.store.getRun('ext-other').usage, null);
+});
+
+test('quota seed reads a bounded tail of the newest rollout, including resumed files from yesterday', t => {
+  const f = fixture(t);
+  const read = () => readLatestRolloutQuota({ codexHome: f.watcher.codexHome, now: () => start });
+  assert.equal(read(), null);
+  const token = (used, ms) => event('token_count', { rate_limits: { primary: { used_percent: used } } }, ms);
+  f.write('other', meta('other') + token(1, 1));
+  f.setTime(start + 100);
+  const latest = f.write('older', meta('older') + 'x'.repeat(2 * 1024 * 1024) + '\n' + token(11, 10)
+    + token(16, 20) + event('token_count', { rate_limits: null }) + '{"rate_limits":', f.yesterday);
+  const seed = read();
+  assert.equal(seed.primary.remainingPercent, 84);
+  assert.equal(seed.updatedAt, start + 20);
+  assert.equal(seed.source, 'rollout');
+  assert.equal(f.reads.length, 1);
+  assert.equal(f.reads[0].file, latest);
+  assert.ok(f.reads[0].pos > 0 && f.reads[0].length <= 65536);
+  f.setTime(start + 200);
+  f.write('today', token(27, 100).trimEnd());
+  assert.equal(read().primary.remainingPercent, 73);
+});
 
 test('maps root rollout records to run metadata and the bridge timeline', async t => {
   const f = fixture(t);

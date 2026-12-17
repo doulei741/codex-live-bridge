@@ -4,10 +4,23 @@ import type { QueuedMessage, SendArgs, SendResult } from './composer';
 import { computeContextTelemetry } from '../src/usage.js';
 import { settingsTarget } from '../src/settings-view.js';
 import { demoSettings } from './settings';
+import type { Quota } from './quota';
 
 export function demoHistory() {
   const demoPages = new Map<string, {detail: RunDetail; events: NormalizedEvent[]}>();
   const now = Date.now();
+  const window = (windowMinutes: number, usedPercent: number, remainingHours: number) =>
+    ({ windowMinutes, usedPercent, remainingPercent: 100 - usedPercent, resetsAt: Math.floor(now / 1000) + 3600 * remainingHours });
+  const quota: Quota = {
+    planType: 'pro_max', primary: window(300, 16, 3), secondary: window(10080, 10, 108),
+    credits: { hasCredits: true, balance: '25', unlimited: false }, updatedAt: now - 45000,
+  };
+  function refreshQuota() {
+    const used = Math.min(100, quota.primary!.usedPercent + 1);
+    quota.primary = { ...quota.primary!, usedPercent: used, remainingPercent: 100 - used };
+    quota.updatedAt = Date.now();
+    return { ...quota };
+  }
   const demoRuns: RunSummary[] = [
     {
       runId: 'run-live-1',
@@ -76,7 +89,9 @@ export function demoHistory() {
       kind: 'agent_message',
       itemId: 'item_0',
       status: 'completed',
-      data: { text: "### 事件解析\n已完成 **边界检查**，正在验证 `event-parser.js`。\n- 保留跨分块的 UTF-8 字符\n- 截断超长命令输出\n```js\nconst events = parseCodexLine(line);\n```" },
+      data: { text: "### 事件解析\n已完成 **边界检查**，正在验证 `event-parser.js`。\n\n" +
+        "| 测试场景 | 结果 |\n| --- | --- |\n| 跨分块 UTF-8 字符 | 完整保留 |\n| 超长命令输出 | 安全截断 |\n\n" +
+        "```js\nconst events = parseCodexLine(line);\n```" },
     },
     {
       seq: 2,
@@ -205,7 +220,7 @@ export function demoHistory() {
     demoPages.set(id, { detail, events: [{ seq: 1, ts, kind: 'agent_message', status: 'completed', data: { text: detail.finalOutput } }] });
     return { action: 'started', run: detail };
   }
-  return { pages: demoPages, settings, queue, send };
+  return { pages: demoPages, settings, queue, send, get quota() { return { ...quota }; }, refreshQuota };
 }
 
 export function demoCompact(run: RunSummary) {

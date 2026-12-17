@@ -8,6 +8,24 @@ const { PollLoop } = require('../ui/poll-loop.js');
 const { cacheHitRate, formatContextUsage, contextRemindText, buildHandoffPrompt } = require('../ui/ui-utils.js');
 const { computeContextTelemetry } = require('../src/usage.js');
 
+test('Markdown tables, quotes and rules escape cell contents and respect fences', () => {
+  const html = renderMarkdown([
+    '| Name | Value |', '| :--- | ---: |', '| **path** | a\\|b |',
+    '| <img onerror="bad"> | ' + '\x60<script>\x60' + ' |', '| short |',
+    '', '> **Note**', '> <svg onload=x>', '---', '~~~', 'a | b', '--- | ---', '> test', '---', '~~~',
+  ].join('\n'));
+  assert.match(html, /class="md-table-wrap"><table><thead><tr><th>Name<\/th><th align="right">Value/);
+  assert.match(html, /<td><strong>path<\/strong><\/td><td align="right">a\|b<\/td>/);
+  assert.match(html, /<td>short<\/td><td align="right"><\/td>/);
+  assert.match(html, /<code>&lt;script&gt;<\/code>/);
+  assert.match(html, /<blockquote><p><strong>Note<\/strong><\/p><p>&lt;svg onload=x&gt;<\/p><\/blockquote><hr>/);
+  assert.doesNotMatch(html, /<(?:img|script|svg)/);
+  assert.equal(html.match(/<table>/g).length, 1);
+  assert.match(html, /<pre><code>a \| b\n--- \| ---\n&gt; test\n---<\/code>/);
+  assert.doesNotMatch(renderMarkdown('a | b\n| --- |'), /<table>/);
+  assert.match(renderMarkdown('a | b\n--- | :---:\n1 | 2'), /<td align="center">2/);
+});
+
 test('context labels, Markdown snapshots and Gemini reminders use the selected thread telemetry', () => {
   const context = computeContextTelemetry({ usedTokens: 229000, windowTokens: 258400 });
   const run = { title: 'Trajectory', threadId: 'T1', context };

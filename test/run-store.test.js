@@ -344,6 +344,41 @@ test('isolates concurrent runs and supports independent waiters and wait timeout
     ['run_started', 'thread_started', 'run_finished']);
 });
 
+test('thread dialogues isolate essentials, keep all 20 turns, and bound escaped UTF-8 bytes', () => {
+  const store = new RunStore();
+  const huge = '中文🌐\u0000"\\'.repeat(5000);
+  const ids = Array.from({ length: 20 }, (_, i) => {
+    const { runId } = store.createRun({ ...runOptions, prompt: 'ask ' + i + huge });
+    store.recordSteer(runId, 'guide ' + i);
+    store.addEvent(runId, { kind: 'command', data: { command: 'echo private', output: 'private output' } });
+    store.addEvent(runId, { kind: 'file_change', data: { changes: [{ path: i ? 'file.js' : huge, kind: 'add' }] } });
+    store.finishRun(runId, { status: 'completed', finalOutput: 'reply ' + i + huge, stderr: 'private error' });
+    return runId;
+  });
+  const turns = store.getThreadDialogues([...ids, 'missing']);
+  const encoded = JSON.stringify(turns);
+  assert.ok(Buffer.byteLength(encoded) <= 220 * 1024);
+  assert.doesNotMatch(encoded, /private/);
+  assert.deepEqual(turns.map(turn => turn.runId), ids);
+  turns.forEach((turn, i) => {
+    assert.ok(turn.prompt.startsWith('ask ' + i));
+    assert.ok(turn.finalOutput.startsWith('reply ' + i));
+    assert.equal(turn.prompt.isWellFormed(), true);
+    assert.equal(turn.finalOutput.isWellFormed(), true);
+    assert.equal(turn.steeredMessages[0].text, 'guide ' + i);
+    assert.equal(turn.commandCount, 1);
+    assert.equal(turn.eventCount, 5);
+    assert.equal('events' in turn || 'stderr' in turn || 'cwd' in turn || 'title' in turn, false);
+  });
+  turns[1].filesChanged[0].path = 'mutated';
+  turns[1].steeredMessages[0].text = 'mutated';
+  const full = store.getRun(ids[1]);
+  assert.equal(full.prompt, 'ask 1' + huge);
+  assert.equal(full.filesChanged[0].path, 'file.js');
+  assert.equal(full.steeredMessages[0].text, 'guide 1');
+  assert.equal(store.getRun(ids[0]).filesChanged[0].path, huge);
+});
+
 test('finished payloads share a six-entry LRU; listing and active runs never read cold snapshots', t => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-bridge-cache-'));
   const store = new RunStore({ dataDir });
@@ -360,6 +395,7 @@ test('finished payloads share a six-entry LRU; listing and active runs never rea
   }
   const reads = t.mock.method(fs, 'readFileSync');
   assert.equal(store.listRuns().length, 9);
+  assert.deepEqual(store.getThreadDialogues(ids).map(turn => turn.prompt), ids.map((_, i) => 'prompt ' + i));
   for (const summary of store.listRuns()) {
     for (const field of ['prompt', 'finalOutput', 'stderr', 'error', 'events']) assert.ok(!Object.hasOwn(summary, field));
   }
@@ -379,9 +415,32 @@ test('finished payloads share a six-entry LRU; listing and active runs never rea
   t.after(() => reader.close());
   const peerReads = t.mock.method(fs, 'readFileSync');
   assert.equal(reader.listRuns().find(run => run.runId === ids[0]).conversationTitle, 'Release notes');
+  assert.deepEqual(reader.getThreadDialogues(ids).map(turn => [turn.finalOutput, turn.error]),
+    ids.map((_, i) => ['reply ' + i, 'error ' + i]));
   assert.equal(peerReads.mock.callCount(), 0);
   assert.equal(reader.getRun(ids[0]).prompt, 'prompt 0');
   assert.equal(peerReads.mock.callCount(), 1);
+});
+
+test('cold discovery reads metadata prefixes and skips large command transcripts until requested', t => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-dialogue-prefix-'));
+  const writer = new RunStore({ dataDir });
+  const ids = [];
+  for (let i = 0; i < 3; i++) {
+    const { runId } = writer.createRun({ ...runOptions, prompt: '检查 "events" ' + 'x'.repeat(i * 8000) });
+    ids.push(runId);
+    writer.addEvent(runId, { kind: 'command', status: 'completed', data: { command: 'test', output: 'z'.repeat(65536) } });
+    writer.finishRun(runId, { status: 'completed', finalOutput: 'Ready ' + i });
+  }
+  writer.close();
+  const reads = t.mock.method(fs, 'readFileSync');
+  const reader = new RunStore({ dataDir });
+  t.after(() => reader.close());
+  assert.equal(reader.listRuns().length, ids.length);
+  assert.deepEqual(reader.getThreadDialogues(ids).map(t => t.finalOutput), ['Ready 0', 'Ready 1', 'Ready 2']);
+  assert.equal(reads.mock.callCount(), 0);
+  assert.equal(reader.getEvents(ids[2]).events[1].data.output.length, 65536);
+  assert.equal(reads.mock.callCount(), 1);
 });
 
 test('terminal external sessions rehydrate from the same disk tier and share its LRU budget', t => {

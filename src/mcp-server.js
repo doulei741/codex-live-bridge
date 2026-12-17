@@ -5,12 +5,13 @@ const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
 const { watch } = require('node:fs');
-const { ExternalSessionWatcher, readThreadRolloutContext } = require('./external-session-watcher');
+const { ExternalSessionWatcher, readThreadRolloutContext, readLatestRolloutQuota } = require('./external-session-watcher');
+const { QuotaStore } = require('./quota-store');
 const { SettingsStore, readAvailableModels, EFFORTS, POLICY_MODES, SERVICE_TIER_CHOICES } = require('./settings-store');
 const { settingsTarget, settingsView, settingsSummary } = require('./settings-view');
-const { normalizeWorkspacePath } = require('./workspace-key');
+const { normalizeWorkspacePath, threadRunIds } = require('./workspace-key');
 const { RunStore, queueKey } = require('./run-store');
-const { startCodexRun, startCodexCompact, killRun, canSteerRun, steerRun,
+const { startCodexRun, startCodexCompact, killRun, canSteerRun, steerRun, fetchAccountRateLimits,
   isValidResumeThreadId, readLocalCodexConfig, resolveExecutionConfig } = require('./codex-runner');
 const { truncateText } = require('./event-parser');
 const { formatUsage, formatContextSummary, formatContextAdvisory, reconcileRolloutContext } = require('./usage');
@@ -99,9 +100,15 @@ const tools = [
         selected_run_id: runId, workspace_key: string, after_seq: { ...integer, minimum: 0 }, limit: { ...integer, minimum: 1 },
         wait_ms: { ...integer, default: 0, description: 'Wait for a change when caught up. Clamped to 0–2500 milliseconds.' },
         known_run_count: { ...integer, minimum: 0 }, known_status: string,
+        detail_only: { ...boolean, description: 'Return the dialogue without advancing the event cursor.' },
       },
     },
     _meta: appOnly,
+  },
+  {
+    name: 'app_refresh_quota',
+    description: 'Read account rate limits from Codex on demand.',
+    inputSchema: { type: 'object', properties: {} }, _meta: appOnly,
   },
   {
     name: 'app_send_message',
@@ -191,7 +198,7 @@ function validateArguments(tool, args) {
   }
 }
 
-function getState(store, { selected_run_id, workspace_key, after_seq = 0, limit } = {}) {
+function getState(store, { selected_run_id, workspace_key, after_seq = 0, limit, detail_only } = {}) {
   const runs = store.listRuns();
   let selectedRun = store.getRun(selected_run_id);
   if (!selectedRun) {
@@ -203,7 +210,7 @@ function getState(store, { selected_run_id, workspace_key, after_seq = 0, limit 
   }
   // A server crash can roll the persisted cursor back past the last UI delivery.
   const resetCursor = !!selectedRun && after_seq > selectedRun.eventCount;
-  const page = store.getEvents(selectedRun?.runId, resetCursor ? 0 : after_seq, limit);
+  const page = store.getEvents(selectedRun?.runId, resetCursor ? 0 : after_seq, detail_only ? 0 : limit);
   const queuedMessages = selectedRun ? store.listQueued(queueKey(selectedRun)) : [];
   return { serverTime: Date.now(), runs, selectedRun, queuedMessages, ...page, ...(resetCursor ? { resetCursor } : {}) };
 }
@@ -218,7 +225,7 @@ async function getMonitorState(store, args) {
 
   // No await between checking the cursor and subscribing. A wakeup can also mean a
   // different run started or finished; take a fresh snapshot for the sidebar.
-  await store.waitForChange(id, state.nextSeq, waitMs);
+  await store.waitForChange(id, args.detail_only ? state.selectedRun?.eventCount : state.nextSeq, waitMs);
   const next = getState(store, args);
   if (!args.selected_run_id && next.selectedRun?.runId !== id) {
     return getState(store, { ...args, after_seq: 0 });
@@ -263,7 +270,54 @@ function previewRun(run) {
 }
 
 const settingsStores = new WeakMap();
+const quotaFeeds = new WeakMap();
 const configCache = {};
+
+function accountQuota(store) {
+  if (quotaFeeds.has(store)) return quotaFeeds.get(store);
+  const quota = new QuotaStore({ dataDir: store.dataDir });
+  let seeded = false;
+  let pending;
+  let retryAfter = 0;
+  let failure;
+  function read() {
+    const current = quota.read();
+    if (seeded) return current;
+    seeded = true;
+    if (current) return current;
+    try {
+      const seed = readLatestRolloutQuota();
+      return seed ? quota.update(seed, seed) : null;
+    } catch { return null; }
+  }
+  function publish(raw, source, updatedAt) {
+    const before = read();
+    const snapshot = quota.update(raw, { source, updatedAt });
+    if (snapshot !== before) store.notifyChange();
+    return snapshot;
+  }
+  function onRateLimits(...args) {
+    try { publish(...args); } catch { /* Account telemetry must never interrupt a turn. */ }
+  }
+  function refresh() {
+    if (pending) return pending;
+    if (Date.now() < retryAfter) return failure || toolResult('Cached Codex quota.', { quota: read(), throttled: true });
+    retryAfter = Date.now() + 15_000;
+    failure = null;
+    pending = fetchAccountRateLimits({}).then(raw => {
+      const snapshot = publish(raw, 'app_server');
+      if (!snapshot) throw new Error('Codex did not return rate limits.');
+      return toolResult('Codex quota refreshed.', { quota: snapshot });
+    }).catch(() => {
+      failure = { ...toolResult('未能读取 Codex 额度，请检查登录状态后重试。', { quota: read() }), isError: true };
+      return failure;
+    }).finally(() => { pending = null; });
+    return pending;
+  }
+  const feed = { read, onRateLimits, refresh };
+  quotaFeeds.set(store, feed);
+  return feed;
+}
 
 function sharedSettings(store) {
   if (!settingsStores.has(store)) settingsStores.set(store, new SettingsStore({ dataDir: store.dataDir }));
@@ -470,6 +524,7 @@ function compactThread(store, args, fromApp) {
   const target = dispatchTarget(args, threadId, latest);
   const config = settingsPayload(store, {}, target);
   const run = startCodexCompact({
+    onRateLimits: accountQuota(store).onRateLimits,
     runStore: store, threadId, trigger: fromApp ? 'manual' : 'gemini', cwd: target.cwd,
     conversationId: target.conversationId,
     conversationTitle: args.conversation_title ?? latest?.conversationTitle,
@@ -485,6 +540,7 @@ function startUserTurn(store, { prompt, cwd, threadId, conversationId, conversat
   const target = settingsTarget({ cwd: targetCwd(cwd), thread_id: threadId, conversation_id: conversationId });
   const config = settingsPayload(store, {}, target);
   return startCodexRun({
+    onRateLimits: accountQuota(store).onRateLimits,
     runStore: store, prompt, cwd: target.cwd, mode: 'exec', sandbox, trigger: 'user',
     resumeThreadId: threadId || undefined, conversationId, conversationTitle,
     settings: config.settings, fieldScopes: config.fieldScopes, localConfig: config.localConfig, availableModels: config.availableModels,
@@ -584,6 +640,7 @@ async function callTool(store, { name, arguments: args = {} }, client) {
       }
       const recentUserTurns = store.findRecentUserTurns(target);
       const run = startCodexRun({
+        onRateLimits: accountQuota(store).onRateLimits,
         settings: config.settings, fieldScopes: config.fieldScopes, localConfig: config.localConfig, availableModels: config.availableModels,
         runStore: store, prompt: effectivePrompt, cwd: target.cwd,
         conversationId: target.conversationId, conversationTitle: args.conversation_title ?? latest?.conversationTitle,
@@ -624,11 +681,15 @@ async function callTool(store, { name, arguments: args = {} }, client) {
       return sendMessage(store, args);
     case 'app_cancel_queued':
       return toolResult('Queue updated.', { cancelled: store.cancelQueued(args.queue_id), queueId: args.queue_id });
+    case 'app_refresh_quota':
+      return accountQuota(store).refresh();
     case 'app_get_state': {
       const state = limitMonitorPage(await getMonitorState(store, args));
       const target = args.workspace_key && !args.selected_run_id
         ? { workspace_key: args.workspace_key } : { run_id: state.selectedRun?.runId };
       return toolResult('Codex Live state.', { ...state, settingsSummary: settingsSummary(settingsPayload(store, target)),
+        threadTurns: store.getThreadDialogues(threadRunIds(state.runs, state.selectedRun?.runId)),
+        quota: accountQuota(store).read(),
         hostSupportsAuxPane: client.hostSupportsAuxPane === true });
     }
     case 'app_get_settings':
@@ -764,13 +825,13 @@ function main(args) {
     : args[dataDirIndex + 1];
   if (!dataDir) throw new Error('--data-dir requires a path');
   const store = new RunStore({ dataDir });
-  const external = new ExternalSessionWatcher({ store });
+  const external = new ExternalSessionWatcher({ store, onRateLimits: accountQuota(store).onRateLimits });
   external.start();
   // Directory watches survive atomic replacement of settings.json.
   let settingsWatch;
   try {
     settingsWatch = watch(dataDir, { persistent: false }, (_, name) => {
-      if (!name || name === 'settings.json') store.notifyChange();
+      if (!name || name === 'settings.json' || name === 'quota.json') store.notifyChange();
     });
     settingsWatch.on('error', () => settingsWatch.close());
   } catch { /* Every state read and dispatch also checks the settings file. */ }

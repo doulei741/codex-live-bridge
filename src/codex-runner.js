@@ -10,7 +10,7 @@ const { parseCodexLine, systemLog, truncateText, TEXT_LIMIT } = require('./event
 const { EFFORTS, SERVICE_TIERS, normalizeServiceTier, fileStamp, readAvailableModels, withWriteLock } = require('./settings-store');
 const { computeContextTelemetry, reconcileRolloutContext } = require('./usage');
 const { readThreadRolloutContext, writerIsActive } = require('./external-session-watcher');
-const { createAppServerTurn } = require('./app-server-turn');
+const { createAppServerTurn, createAccountChannel } = require('./app-server-turn');
 
 const activeRuns = new Map();
 
@@ -314,6 +314,35 @@ function spawnCodex(binary, args, cwd, codexHome, spawnImpl) {
     : spawnImpl(binary, args, options);
 }
 
+async function fetchAccountRateLimits({ codexBinOverride, codexHome, timeoutMs = 12_000, spawnImpl = spawn } = {}) {
+  for (const active of activeRuns.values()) {
+    if (active.readRateLimits) return active.readRateLimits(timeoutMs);
+  }
+
+  const child = spawnCodex(codexBinOverride || resolveCodexBinary(), ['app-server', '--listen', 'stdio://'],
+    process.cwd(), codexHome, spawnImpl);
+  const account = createAccountChannel(child.stdin, undefined, () => 2);
+  child.stdin.on('error', account.close);
+  child.once('error', account.close);
+  child.stderr.resume();
+  const flush = lineBuffer(child.stdout, line => {
+    let msg;
+    try { msg = JSON.parse(line); } catch { return; }
+    if (!msg || account.handle(msg) || msg.method || msg.id !== 1) return;
+    if (msg.error || !msg.result) return account.close(new Error(msg.error?.message || 'App-server initialization failed'));
+    try { account.initialized(); } catch (error) { account.close(error); }
+  });
+  child.once('close', () => { flush(); account.close(); });
+  try {
+    const result = account.read(timeoutMs);
+    try { account.initialize(); } catch (error) { account.close(error); }
+    return await result;
+  } finally {
+    child.stdin.end();
+    terminateChild(child);
+  }
+}
+
 // Multiple Gemini windows can share the snapshot directory. Publish the run
 // reservation before releasing the per-thread lock so both writers see it.
 function admitThreadRun(runStore, threadId, mode, codexHome, create, trigger) {
@@ -340,7 +369,7 @@ function startCodexRun({
   runStore, prompt, cwd = process.cwd(), title, mode = 'exec',
   model, reasoningEffort, serviceTier, sandbox, resumeThreadId, conversationId, conversationTitle,
   ephemeral = false, skipGitRepoCheck = true, timeoutMs, transport, trigger = 'gemini',
-  spawnImpl = spawn, codexBinOverride, codexHome, settings, fieldScopes, localConfig, availableModels,
+  spawnImpl = spawn, codexBinOverride, codexHome, settings, fieldScopes, localConfig, availableModels, onRateLimits,
 }) {
   mode = mode === 'review' ? 'review' : 'exec';
   if (resumeThreadId !== undefined && !isValidResumeThreadId(resumeThreadId)) {
@@ -465,7 +494,7 @@ function startCodexRun({
   try {
     const args = transport === 'exec' ? execArgs() : ['app-server', '--listen', 'stdio://'];
     child = spawnCodex(binary, args, cwd, codexHome, spawnImpl);
-    if (transport === 'app-server') app = createAppServerTurn({ runStore, run, stdin: child.stdin, finish, previousContext });
+    if (transport === 'app-server') app = createAppServerTurn({ runStore, run, stdin: child.stdin, finish, previousContext, onRateLimits });
   } catch (error) {
     finish('failed', null, error.message);
     cleanup();
@@ -503,7 +532,7 @@ function startCodexRun({
     finish(status, code, error);
     cleanup();
   });
-  activeRuns.set(runId, { app, stop: () => stop('killed', 'Run was stopped') });
+  activeRuns.set(runId, { app, readRateLimits: app?.readRateLimits, stop: () => stop('killed', 'Run was stopped') });
   timer = setTimeout(() => stop('timed_out', `Run timed out after ${timeoutMs} ms`), timeoutMs);
   timer.unref();
   // A child that exits before consuming stdin can emit EPIPE before its close event.
@@ -517,7 +546,7 @@ function startCodexRun({
 function startCodexCompact({
   runStore, threadId, cwd = process.cwd(), title, trigger = 'manual', model, reasoningEffort, serviceTier,
   conversationId, conversationTitle, timeoutMs = 180_000, spawnImpl = spawn, codexBinOverride,
-  codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), settings, fieldScopes, localConfig, availableModels,
+  codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), settings, fieldScopes, localConfig, availableModels, onRateLimits,
 }) {
   if (!isValidResumeThreadId(threadId)) throw new TypeError('Invalid thread_id');
   threadId = threadId.trim();
@@ -562,10 +591,11 @@ function startCodexCompact({
   emit('thread_started', { threadId });
   if (before) runStore.updateRunContext(runId, before);
 
-  let child, timer, itemId, observedUsage;
+  let child, timer, itemId, observedUsage, account;
   let compactedObserved = false;
   let settled = false;
   let requestId = 1;
+  let accountId = 4;
   let stderr = '';
 
   function finish(status, exitCode, error, finalOutput) {
@@ -573,6 +603,7 @@ function startCodexCompact({
     settled = true;
     clearTimeout(timer);
     activeRuns.delete(runId);
+    account?.close();
     try {
       runStore.finishRun(runId, { status, exitCode, error, finalOutput, stderr });
     } finally {
@@ -587,7 +618,7 @@ function startCodexCompact({
   function send(method, params, id) {
     if (settled) return;
     try {
-      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
+      account.write({ id, method, params });
     } catch (error) {
       finish('failed', null, error.message);
     }
@@ -624,13 +655,14 @@ function startCodexCompact({
     let msg;
     try { msg = JSON.parse(line); } catch { emit('system_log', systemLog(line).data); return; }
     if (!msg || typeof msg !== 'object') return;
+    if (account.handle(msg)) return;
     if (typeof msg.method !== 'string') {
       if (msg.error && [1, 2, 3].includes(msg.id)) {
         finish('failed', null, msg.error.message || 'Compaction failed');
       } else if (msg.id === requestId && Object.hasOwn(msg, 'result')) {
         if (requestId === 1) {
           requestId = 2;
-          send('initialized', {});
+          try { account.initialized(); } catch (error) { return finish('failed', null, error.message); }
           send('thread/resume', { threadId, cwd, excludeTurns: true, ...(model && { model }),
             ...(serviceTier && { serviceTier }),
             ...(fieldScopes && { config: { model_reasoning_effort: reasoningEffort } }) }, 2);
@@ -682,6 +714,7 @@ function startCodexCompact({
   try {
     child = spawnCodex(codexBinOverride || resolveCodexBinary(), ['app-server', '--listen', 'stdio://'],
       cwd, codexHome, spawnImpl);
+    account = createAccountChannel(child.stdin, onRateLimits, () => accountId++);
     const flushStdout = lineBuffer(child.stdout, onMessage);
     const flushStderr = lineBuffer(child.stderr, line => {
       if (settled || !line.trim()) return;
@@ -696,11 +729,11 @@ function startCodexCompact({
       const message = compactedObserved ? 'Compaction ended before turn/completed' : 'App-server exited before compaction completed';
       finish('failed', code, `${message} (${signal || code})`);
     });
-    activeRuns.set(runId, { stop: () => finish('killed', null, 'Run was stopped') });
+    activeRuns.set(runId, { readRateLimits: account.read, stop: () => finish('killed', null, 'Run was stopped') });
     const timeout = Number.isFinite(timeoutMs) ? Math.max(5000, Math.min(600000, timeoutMs)) : 180000;
     timer = setTimeout(() => finish('timed_out', null, `Compaction timed out after ${timeout} ms`), timeout);
     timer.unref();
-    send('initialize', { clientInfo: { name: 'codex-bridge', version: '2.1.0' } }, 1);
+    account.initialize('2.1.0');
   } catch (error) {
     finish('failed', null, error.message);
   }
@@ -724,5 +757,5 @@ async function steerRun(runId, prompt) {
 
 module.exports = {
   resolveCodexBinary, clampReasoningEffort, readLocalCodexConfig, resolveExecutionConfig, isValidResumeThreadId,
-  startCodexRun, startCodexCompact, killRun, canSteerRun, steerRun, terminateChild,
+  startCodexRun, startCodexCompact, killRun, canSteerRun, steerRun, terminateChild, fetchAccountRateLimits,
 };

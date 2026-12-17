@@ -14,6 +14,11 @@ let threadId;
 readline.createInterface({ input: process.stdin }).on('line', line => {
   const { jsonrpc, id, method, params } = JSON.parse(line);
   assert.equal(jsonrpc, '2.0');
+  if (method === 'account/rateLimits/read') {
+    assert.ok(step >= 2);
+    assert.deepEqual(params, { excludeResetCreditDetails: true });
+    return send({ id, result: { rateLimits: options.rateLimits } });
+  }
   assert.equal(method, methods[step++]);
   if (options.failId && options.failId === id) {
     send({ id, error: { code: -32000, message: 'Rejected ' + method } });
@@ -28,6 +33,7 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     case 'initialized':
       assert.equal(id, undefined);
       assert.deepEqual(params, {});
+      if (options.rateLimits) send({ method: 'account/rateLimits/updated', params: { rateLimits: options.rateLimits } });
       break;
     case 'thread/resume':
       assert.equal(id, 2);

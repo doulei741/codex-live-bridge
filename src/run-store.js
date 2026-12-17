@@ -12,6 +12,10 @@ const { normalizeWorkspacePath } = require('./workspace-key');
 const MAX_EVENTS = 2_000;
 const MAX_RUNS = 50;
 const HOT_RUN_CACHE_SIZE = 6;
+const THREAD_DIALOGUE_BYTES = 220 * 1024;
+const TURN_TEXT_BYTES = 12 * 1024;
+// Three 40-character fields, even if each character needs six JSON bytes.
+const MIN_TEXT_BYTES = 768;
 const ACTIVITY = { agent_message: 'GPT 回复中', reasoning: '思考中', file_change: '更新文件',
   turn_started: '开始执行', run_started: '启动 Codex', context_compaction: '压缩上下文中', user_steer: '收到用户实时指令' };
 const TERMINAL_STATUSES = new Set(['completed', 'failed', 'killed', 'timed_out']);
@@ -35,12 +39,84 @@ function summarize(run) {
   return summary;
 }
 
+function jsonBytes(value) {
+  return Buffer.byteLength(JSON.stringify(value));
+}
+
+// Measure escaped JSON, not UTF-16 length. Short fields stay intact when a
+// single large field needs clipping. truncateText keeps surrogate pairs whole.
+function dialogueText(run, budget = TURN_TEXT_BYTES) {
+  let limit = Math.min(budget, TURN_TEXT_BYTES);
+  for (;;) {
+    const text = {
+      prompt: truncateText(run.prompt ?? '', limit),
+      finalOutput: truncateText(run.finalOutput ?? '', limit),
+      error: run.error == null ? null : truncateText(run.error, limit),
+    };
+    const bytes = jsonBytes(text);
+    if (bytes <= budget || limit <= 40) return text;
+    limit = Math.max(40, Math.floor(limit * Math.min(.9, budget / bytes)));
+  }
+}
+
+function dialogue(run, budget) {
+  const { runId, steeredMessages, filesChanged, usage, context, durationMs, status,
+    eventCount, commandCount, mode, trigger, model, reasoningEffort, serviceTier,
+    threadId, resumedFromThreadId, startedAt, finishedAt } = run;
+  let meta = { runId, steeredMessages, filesChanged, usage, context, durationMs, status,
+    eventCount, commandCount, mode, trigger, model, reasoningEffort, serviceTier,
+    threadId, resumedFromThreadId, startedAt, finishedAt };
+  // The summaries already carry these collections. Keep only complete entries
+  // in an oversized preview so even a huge patch cannot crowd out other turns.
+  let metaBytes = jsonBytes(meta);
+  if (metaBytes > budget - MIN_TEXT_BYTES) {
+    for (const key of ['steeredMessages', 'filesChanged']) {
+      let remaining = Math.floor(budget / 4);
+      const end = meta[key].findIndex(item => (remaining -= jsonBytes(item) + 1) < 0);
+      if (end !== -1) meta[key].length = end;
+    }
+    metaBytes = jsonBytes(meta);
+    if (metaBytes > budget - MIN_TEXT_BYTES) {
+      meta = { runId };
+      metaBytes = jsonBytes(meta);
+    }
+  }
+  const text = dialogueText(run, Math.min(TURN_TEXT_BYTES, budget - metaBytes));
+  return { ...meta, ...text };
+}
+
 function queueKey(run) {
   return run.threadId || run.resumedFromThreadId || 'run:' + run.runId;
 }
 
 function snapshotStamp(stat) {
   return [stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join('/');
+}
+
+// Published bridge JSON places run metadata before the events array. Inspect
+// just that prefix for large cold histories. Staged snapshots, active runs and
+// unfamiliar layouts still take the full validation and recovery path.
+function coldHeader(file, size, buffer) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const max = Math.min(size - 1, buffer.length);
+    let offset = 0;
+    while (offset < max) {
+      const n = fs.readSync(fd, buffer, offset, Math.min(8192, max - offset), offset);
+      if (!n) break;
+      offset += n;
+      const prefix = buffer.subarray(0, offset);
+      const end = prefix.indexOf(',"events":[', Math.max(0, offset - n - 10));
+      if (end < 0) continue;
+      let saved;
+      try { saved = JSON.parse(prefix.toString('utf8', 0, end) + '}'); }
+      catch { break; }
+      if (!TERMINAL_STATUSES.has(saved.run?.status)) break;
+      if (fs.readSync(fd, buffer, 0, 2, size - 2) !== 2 ||
+          ![']}', '}}'].includes(buffer.toString('utf8', 0, 2))) break;
+      return saved;
+    }
+  } finally { fs.closeSync(fd); }
 }
 
 function ownerGone(pid, lastWrite) {
@@ -126,6 +202,7 @@ class RunStore {
     }
     const present = new Set();
     const seenPaths = new Set();
+    let headerBuffer;
     let changed = false;
     // Resolve ownership before importing external history, regardless of the
     // directory enumeration order returned by the filesystem.
@@ -146,12 +223,19 @@ class RunStore {
         if (!stat.isFile()) continue;
         stamp = snapshotStamp(stat);
         if (this.#fileStamps.get(filePath) === stamp) continue;
-        saved = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        if (stat.size > 8192 && !match[2] && !this.#hot.has(existing) && !existing?.waiters.size) {
+          headerBuffer ??= Buffer.allocUnsafe(256 * 1024);
+          saved = coldHeader(filePath, stat.size, headerBuffer);
+        }
+        if (!saved) {
+          saved = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+          if (!Array.isArray(saved?.events)) continue;
+        }
       } catch (error) {
         if (error instanceof SyntaxError || error.code === 'ENOENT' || FILE_LOCK_ERRORS.has(error.code)) continue;
         throw error;
       }
-      if (saved?.run?.runId !== id || !Array.isArray(saved.events)
+      if (saved?.run?.runId !== id
           || !Array.isArray(saved.run.filesChanged) || !Number.isSafeInteger(saved.run.eventCount)) continue;
       this.#fileStamps.set(filePath, stamp);
       const external = id.startsWith('ext-');
@@ -175,7 +259,7 @@ class RunStore {
       entry.run = { conversationId: null, conversationTitle: null, context: null, ...saved.run,
         source: external ? 'external' : 'bridge', resumedFromThreadId: saved.run.resumedFromThreadId ?? null };
       entry.recovered = false;
-      entry.events = saved.events.slice(-MAX_EVENTS);
+      entry.events = saved.events?.slice(-MAX_EVENTS) ?? null;
       if (entry.run.status === 'running' || entry.waiters.size || this.#hot.has(entry)) {
         for (const event of entry.events) timeItem(event, entry.itemStarts);
       }
@@ -784,8 +868,8 @@ class RunStore {
 
   #cool(entry) {
     // V8 sliced strings (such as titles derived from prompts) can retain a
-    // multi-megabyte parent. Materialize only the summary when dropping a payload.
-    entry.run = JSON.parse(JSON.stringify(summarize(entry.run)));
+    // multi-megabyte parent. Detach the summary and bounded dialogue together.
+    entry.run = JSON.parse(JSON.stringify({ ...summarize(entry.run), ...dialogueText(entry.run) }));
     entry.events = null;
   }
 
@@ -837,6 +921,18 @@ class RunStore {
   getRun(runId) {
     const entry = this.#read(runId);
     return entry ? this.#detail(entry) : null;
+  }
+
+  getThreadDialogues(runIds) {
+    // No #read here. Projecting history must never promote its command logs
+    // into the hot LRU or evict the selected run's event cursor.
+    const entries = runIds.map(id => this.#runs.get(id)).filter(Boolean);
+    if (!entries.length) return [];
+    // Reserve about 1 KiB per run even if hundreds of simultaneous active turns
+    // temporarily bypass both 50-run retention limits.
+    if (entries.length > 220) entries.splice(0, entries.length - 220);
+    const budget = Math.floor((THREAD_DIALOGUE_BYTES - 1) / entries.length) - 1;
+    return entries.map(entry => dialogue(this.#detail(entry), budget));
   }
 
   listRuns() {

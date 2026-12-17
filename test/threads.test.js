@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { groupThreads, groupWorkspaces, contextTarget, promptPreview } = require('../ui/threads');
+const { threadRunIds } = require('../src/workspace-key');
 const { prettifyCommand, buildThreadReport, fileUri } = require('../ui/ui-utils');
 const { PollLoop } = require('../ui/poll-loop');
 
@@ -44,6 +45,11 @@ test('conversation and resume links compose transitively regardless of arrival o
   const input = [separate, fourth, third, second, first];
   const [thread, other] = groupThreads(input);
   assert.deepEqual(thread.turns, [first, second, third, fourth]);
+  for (const run of thread.turns) {
+    assert.deepEqual(threadRunIds(input, run.runId), thread.turns.map(t => t.runId));
+  }
+  assert.deepEqual(threadRunIds(input, separate.runId), [separate.runId]);
+  assert.deepEqual(threadRunIds(input, 'missing'), []);
   assert.equal(thread.title, 'Build review');
   assert.equal(thread.id, first.runId);
   assert.equal(thread.active, fourth);
@@ -78,11 +84,11 @@ test('same-tick resumed dispatches preserve the store order even with random UUI
   assert.deepEqual(groupThreads([first, last, fork])[0].turns, [first, fork, last]);
 });
 
-test('prompt preview shows eight whole lines or exactly six when collapsed', () => {
-  const lines = Array.from({ length: 9 }, (_, i) => '行 ' + (i + 1));
-  const eight = lines.slice(0, 8).join('\n');
-  assert.deepEqual(promptPreview(eight), { text: eight, lineCount: 8, truncated: false });
-  assert.deepEqual(promptPreview(lines.join('\r\n')), { text: lines.slice(0, 6).join('\n'), lineCount: 9, truncated: true });
+test('prompt preview shows ten whole lines before offering expansion', () => {
+  const lines = Array.from({ length: 11 }, (_, i) => '行 ' + (i + 1));
+  const ten = lines.slice(0, 10).join('\n');
+  assert.deepEqual(promptPreview(ten), { text: ten, lineCount: 10, truncated: false });
+  assert.deepEqual(promptPreview(lines.join('\r\n')), { text: ten, lineCount: 11, truncated: true });
   assert.equal(promptPreview(lines.join('\n'), true).text, lines.join('\n'));
 });
 

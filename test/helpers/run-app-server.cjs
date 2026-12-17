@@ -41,6 +41,13 @@ createInterface({ input: process.stdin }).on('line', line => {
     case 'initialized':
       assert.equal(id, undefined);
       assert.deepEqual(params, {});
+      if (options.rateLimits) send({ method: 'account/rateLimits/updated', params: { rateLimits: options.rateLimits } });
+      break;
+    case 'account/rateLimits/read':
+      assert.deepEqual(params, { excludeResetCreditDetails: true });
+      if (!options.ignoreQuota) send({ id, result: { rateLimits: {
+        planType: 'pro', primary: { usedPercent: 16, windowDurationMins: 300 },
+      } } });
       break;
     case 'thread/resume':
     case 'thread/start':

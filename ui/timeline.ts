@@ -42,15 +42,26 @@ type Context = {
   file: (file: { path: string; kind: string }) => HTMLElement;
   copy: (value: string, target: HTMLElement) => void;
   changed: () => void;
+  requestSteps: () => void;
 };
 type Run = {
   mode?: string;
+  context?: { beforeCompactTokens?: number; afterCompactTokens?: number } | null;
+  eventCount: number;
+  steeredMessages?: { text: string; ts: number }[];
   status: string; durationMs: number; startedAt: number; finishedAt: number | null; commandCount: number;
   activityPreview?: string; filesChanged: {path: string; kind: string}[]; finalOutput?: string; error?: string | null;
 };
 
 function isDialogue(event: TimelineEvent) {
   return event.kind === 'agent_message' || event.kind === 'user_steer';
+}
+
+function compactLabel(run: Run, before?: number, after?: number, saved?: number) {
+  if (before != null && after != null) {
+    return `${compact(before)} → ${compact(after)} (已释放 ${compact(saved ?? Math.max(0, before - after))})`;
+  }
+  return run.status === 'completed' ? '上下文压缩完成' : run.status === 'running' ? '正在压缩上下文…' : '压缩已停止';
 }
 
 // Each turn has its own item-id namespace. Closed rails retain the normalized
@@ -61,14 +72,19 @@ export class Timeline {
   readonly toggle = button('', 'rail-toggle', () => {
     this.manualOpen = !this.isOpen;
     this.refreshVisibility();
+    if (this.isOpen) this.context.requestSteps();
     this.context.changed();
   });
   private railLabel = element('span', 'rail-label');
   private steps = element('div', 'rail-content');
+  private compactPreview?: HTMLElement;
   private fallback = element('div', 'markdown final-response');
   private error = element('div', 'turn-error');
   private finalText = '';
   private latestMessage = '';
+  private steerPreviews: HTMLElement[] = [];
+  private steerKey = '';
+  private steerEvents = new Set<TimelineEvent>();
   private separateReply = false;
   private rows = new Map<string, Row>();
   private sequence = new Map<number, Row>();
@@ -78,11 +94,10 @@ export class Timeline {
   private allExpanded?: boolean;
   private filter = 'all';
   private query = '';
-  private latest = false;
   private run: Run;
   constructor(run: Run, private context: Context) {
     this.run = run;
-    this.toggle.append(element('span', 'disclosure', '›'), this.railLabel);
+    this.toggle.append(this.railLabel, element('span', 'disclosure', '›'));
     this.rail.append(this.toggle, this.steps);
     this.replies.append(this.fallback, this.error);
     this.replies.addEventListener('click', e => {
@@ -92,21 +107,25 @@ export class Timeline {
   }
 
   get events() { return Array.from(this.rows.values(), row => row.event); }
+  get lastReply() { return this.latestMessage; }
   count(filter: string) {
     let total = this.counts.get(filter) || 0;
     if (this.separateReply && (filter === 'all' || filter === 'message')) total++;
+    if (filter === 'all' || filter === 'message') total += this.steerPreviews.length;
     if (this.run.error && (filter === 'all' || filter === 'error')) total++;
     return total;
   }
   get isOpen() {
-    return this.manualOpen ?? (!!this.query || this.filter !== 'all' || this.run.status === 'running' ||
-      (this.latest && (this.run.mode === 'compact' || (!this.run.finalOutput && !!(this.run.commandCount || this.run.filesChanged.length)))));
+    return this.manualOpen ?? (!!this.query || this.filter !== 'all' || this.run.mode === 'compact');
+  }
+  get hasSteps() {
+    return !!(this.count('activity') || this.run.commandCount || this.run.eventCount || this.run.status === 'running');
   }
   private commandOpen(row: Row) {
     return row.expanded ?? this.allExpanded ?? (row.event.status === 'in_progress' || row.filters.includes('error'));
   }
   get hasClosedSteps() {
-    if (!this.isOpen && this.count('activity')) return true;
+    if (!this.isOpen && this.hasSteps) return true;
     for (const row of this.rows.values()) {
       if (row.event.kind === 'command' && !this.commandOpen(row)) return true;
       if (row.event.kind === 'reasoning' && !(row.expanded ?? this.allExpanded)) return true;
@@ -116,7 +135,7 @@ export class Timeline {
   get hasMatch() {
     if (!this.query) return this.count(this.filter) > 0 || !this.fallback.hidden;
     for (const row of this.rows.values()) if (this.matches(row)) return true;
-    return !this.fallback.hidden || !this.error.hidden;
+    return !this.fallback.hidden || !this.error.hidden || this.steerPreviews.some(n => !n.hidden);
   }
   setFilter(filter: string, query: string) {
     if (this.filter === filter && this.query === query) return;
@@ -151,10 +170,9 @@ export class Timeline {
     return this.run.mode === 'compact' && event.kind === 'context_compaction'
       ? 'compact-turn' : event.itemId || 'seq-' + event.seq;
   }
-  update(run: Run, latest: boolean, events: TimelineEvent[], floor = 0) {
+  update(run: Run, events: TimelineEvent[], floor = 0) {
     const previousOpen = this.isOpen;
     this.run = run;
-    this.latest = latest;
     let messagesChanged = false;
     for (const event of events) {
       if (['run_started', 'thread_started', 'turn_started', 'turn_completed', 'run_finished'].includes(event.kind)) continue;
@@ -163,6 +181,7 @@ export class Timeline {
       if (row) {
         if (row.event.seq >= event.seq) continue;
         this.sequence.delete(row.event.seq);
+        this.steerEvents.delete(row.event);
         this.account(row, -1);
       } else {
         row = { event, filters: [] };
@@ -176,12 +195,14 @@ export class Timeline {
       if (event.status === 'in_progress') this.live.add(row);
       else this.live.delete(row);
       if (event.kind === 'agent_message') messagesChanged = true;
+      if (event.kind === 'user_steer') this.steerEvents.add(event);
       this.draw(row, true);
     }
     trimExpiredRows(this.sequence, floor, (row: Row) => {
       this.account(row, -1);
       this.rows.delete(this.rowKey(row.event));
       this.live.delete(row);
+      this.steerEvents.delete(row.event);
       row.node?.remove();
       if (row.event.kind === 'agent_message') messagesChanged = true;
     });
@@ -189,14 +210,65 @@ export class Timeline {
       this.latestMessage = '';
       for (const row of this.rows.values()) if (row.event.kind === 'agent_message') this.latestMessage = row.event.data.text || '';
     }
+    this.syncSteers();
     if (this.isOpen !== previousOpen) this.refreshVisibility();
     else this.updateFrame();
+  }
+
+  private steer(node: HTMLElement, ts: number, text: string) {
+    const date = new Date(ts);
+    const time = element('time', 'turn-time', date.toLocaleTimeString());
+    if (Number.isFinite(date.getTime())) time.dateTime = date.toISOString();
+    const header = element('header', 'prompt-header');
+    header.append(element('strong', 'sender sender-user', '用户实时插话 → GPT'), time);
+    node.className = 'steer-bubble';
+    node.replaceChildren(header, element('div', 'steer-text', text));
+  }
+
+  // Until the corresponding event arrives (or if it aged out), the snapshot
+  // supplies the user's guidance. Match one event per timestamp, including ties.
+  private syncSteers() {
+    if (!this.run.steeredMessages?.length && !this.steerPreviews.length) return;
+    const seen = new Map<number, number>();
+    for (const e of this.steerEvents) seen.set(e.ts, (seen.get(e.ts) || 0) + 1);
+    const missing = (this.run.steeredMessages || []).filter(({ ts }) => {
+      const n = seen.get(ts) || 0;
+      if (n) seen.set(ts, n - 1);
+      return !n;
+    });
+    const key = JSON.stringify(missing);
+    if (key === this.steerKey) return;
+    this.steerKey = key;
+    for (const node of this.steerPreviews) node.remove();
+    this.steerPreviews = missing.map(({ ts, text }) => {
+      const node = element('article');
+      this.steer(node, ts, text);
+      this.replies.insertBefore(node, this.fallback);
+      return node;
+    });
   }
 
   private updateFrame() {
     this.steps.hidden = !this.isOpen;
     this.toggle.setAttribute('aria-expanded', String(this.isOpen));
-    this.rail.hidden = !this.count('activity') && this.run.status !== 'running';
+    this.rail.hidden = !this.hasSteps;
+    // A completed compaction can show its before/after meter without fetching a page.
+    if (this.run.mode === 'compact' && !this.rows.size && this.isOpen && !this.query && this.filter === 'all') {
+      if (!this.compactPreview) {
+        this.compactPreview = element('div', 'step-head');
+        this.compactPreview.append(element('span', 'step-tag', '压缩'), element('span', 'step-summary'));
+        this.steps.append(this.compactPreview);
+      }
+      const context = this.run.context;
+      setText(this.compactPreview.lastElementChild as HTMLElement,
+        compactLabel(this.run, context?.beforeCompactTokens, context?.afterCompactTokens));
+    } else if (this.compactPreview) {
+      this.compactPreview.remove();
+      this.compactPreview = undefined;
+    }
+    for (const node of this.steerPreviews) {
+      node.hidden = !['all', 'message'].includes(this.filter) || (!!this.query && !node.textContent!.toLowerCase().includes(this.query));
+    }
     this.rail.classList.toggle('live', this.run.status === 'running');
     const text = this.run.finalOutput || '';
     const separateReply = !!text && text !== this.latestMessage;
@@ -245,13 +317,7 @@ export class Timeline {
     if (!changed && !fresh) return;
     const data = event.data;
     if (event.kind === 'user_steer') {
-      const date = new Date(event.ts);
-      const time = element('time', 'turn-time', date.toLocaleTimeString());
-      time.dateTime = date.toISOString();
-      const header = element('header', 'prompt-header');
-      header.append(element('strong', 'sender sender-user', '用户实时插话 → GPT'), time);
-      row.node!.className = 'steer-bubble';
-      row.node!.replaceChildren(header, element('div', 'steer-text', data.text));
+      this.steer(row.node!, event.ts, data.text);
       return;
     }
     if (reply) {
@@ -280,11 +346,7 @@ export class Timeline {
       row.node!.replaceChildren(details);
     } else if (event.kind === 'context_compaction') {
       const { beforeTokens, afterTokens, savedTokens } = data;
-      if (beforeTokens != null && afterTokens != null) {
-        setText(label, `${compact(beforeTokens)} → ${compact(afterTokens)} (已释放 ${compact(savedTokens ?? Math.max(0, beforeTokens - afterTokens))})`);
-      } else {
-        setText(label, event.status === 'completed' ? '上下文压缩完成' : this.run.status === 'running' ? '正在压缩上下文…' : '压缩已停止');
-      }
+      setText(label, compactLabel(this.run, beforeTokens, afterTokens, savedTokens));
     } else if (event.kind === 'file_change') {
       const changes = data.changes || [];
       setText(label, changes.length + ' 个文件');
@@ -366,12 +428,12 @@ export class Timeline {
     if (this.run.status === 'running') {
       const action = current?.kind === 'command' ? prettifyCommand(current.data.command) :
         current?.data.tool || current?.data.query || this.run.activityPreview || '等待下一步';
-      summary = '执行中 · ' + action + (current ? ' (' + Math.floor(Math.max(0, now - (current.startedAt ?? current.ts)) / 1000) + 's)' : '');
+      const seconds = Math.floor(Math.max(0, now - (current?.startedAt ?? current?.ts ?? this.run.startedAt)) / 1000);
+      summary = '思考中 · ' + action + ' (' + seconds + 's)';
     } else {
-      const thoughts = this.count('thought');
-      summary = ['执行过程', this.run.commandCount && this.run.commandCount + ' 条命令',
-        this.run.filesChanged.length && '改动 ' + this.run.filesChanged.length + ' 个文件',
-        thoughts && '思考 ' + thoughts + ' 次', clockDuration(this.run.durationMs)].filter(Boolean).join(' · ');
+      const seconds = Math.floor(Math.max(0, this.run.durationMs) / 1000);
+      summary = '思考了 ' + (seconds >= 60 ? Math.floor(seconds / 60) + 'm ' : '') + (seconds % 60) + 's'
+        + (this.run.commandCount ? ' · ' + this.run.commandCount + ' 条命令' : '');
     }
     setText(this.railLabel, summary);
     return summary;

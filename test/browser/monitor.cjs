@@ -12,6 +12,7 @@ after(async () => { await browser?.close(); });
 
 test('streamed command revisions preserve the output node, selected text and scroll position', async t => {
   const { page, panel, nextPoll, deliver, call, updateCommand } = await openMonitor(t, browser);
+  await panel.locator('.rail-toggle').click();
   const pre = panel.locator('pre.cmd-output');
   await pre.evaluate(node => {
     window.originalPre = node;
@@ -53,8 +54,9 @@ test('switch and kill ignore stale poll responses and immediately refresh the se
   await panel.locator('#btn-expand-all').press('j');
   const title = panel.locator('#run-title');
   await title.filter({ hasText: previous.title }).waitFor();
-  assert.ok(await page.evaluate(id => window.requests.some(({ params }) =>
-    params?.name === 'app_get_state' && params.arguments.selected_run_id === id && params.arguments.wait_ms === 0), previous.runId));
+  // Rendering the selected title is synchronous, postMessage to the host is not.
+  await page.waitForFunction(id => window.requests.some(({ params }) =>
+    params?.name === 'app_get_state' && params.arguments.selected_run_id === id && params.arguments.wait_ms === 0), previous.runId);
   await deliver(beforeSwitch);
   assert.equal(await title.textContent(), previous.title);
   await panel.getByText('Reviewed', { exact: true }).waitFor();
@@ -161,7 +163,7 @@ test('advertised host actions send the selected file and context, and clipboard 
     experimental: { [fileMethod]: {} }, updateModelContext: { text: {} },
   });
   await page.evaluate(() => { window.fileResult = { isError: false, tabId: 'fixture' }; });
-  await panel.locator('.rail-content .file-chip').click();
+  await panel.locator('.edited-files-card .open-file').click();
   await panel.locator('#btn-attach').click();
   await page.waitForFunction(() => window.requests.some(req => req.method === 'ui/update-model-context'));
   const calls = await page.evaluate(() => window.requests);
@@ -171,6 +173,7 @@ test('advertised host actions send the selected file and context, and clipboard 
   const context = calls.find(req => req.method === 'ui/update-model-context').params.content[0].text;
   for (const field of [live.runId, 'running', filePath]) assert.ok(context.includes(field), field);
 
+  await panel.locator('.rail-toggle').click();
   await panel.getByRole('button', { name: '复制命令', exact: true }).click();
   assert.equal(await panel.evaluate(() => window.copied), command);
   await panel.getByRole('button', { name: '复制输出', exact: true }).click();
@@ -188,7 +191,7 @@ test('advertised host actions send the selected file and context, and clipboard 
 test('unsupported hosts offer file-path copy and hide conversation attachment', async t => {
   const { page, panel } = await openMonitor(t, browser);
   assert.ok(!await panel.locator('#btn-attach').isVisible());
-  await panel.locator('.rail-content .file-chip').click();
+  await panel.locator('.edited-files-card .open-file').click();
   assert.equal(await panel.evaluate(() => window.copied), filePath);
   const methods = await page.evaluate(() => window.requests.map(req => req.method));
   assert.ok(!methods.includes(fileMethod));
@@ -196,37 +199,45 @@ test('unsupported hosts offer file-path copy and hide conversation attachment', 
 });
 
 test('a resumed thread hydrates both turns, keeps command outputs lazy, and exports the whole dialogue', async t => {
-  const { panel, first, live } = await openMonitor(t, browser, {}, { multi: true });
+  const { page, panel, first, live, nextPoll } = await openMonitor(t, browser, {}, { multi: true });
+  await nextPoll();
   const turns = panel.locator('.dialogue-turn');
   const older = turns.nth(0);
   const newer = turns.nth(1);
   await older.locator('.prompt-body').filter({ hasText: 'Requirement 6' }).waitFor();
   assert.deepEqual(await turns.evaluateAll(nodes => nodes.map(n => n.dataset.runId)), [first.runId, live.runId]);
-  assert.match(await older.locator('.prompt-bubble').textContent(), /Gemini → GPT/);
+  assert.equal(await older.locator('.sender').first().textContent(), 'Gemini');
+  assert.match(await older.locator('.reply-body').innerText(), /Ready for the follow-up/);
+  const reads = () => page.evaluate(id => window.requests.filter(r => r.params?.name === 'app_get_state'
+    && r.params.arguments.selected_run_id === id).map(r => r.params.arguments), first.runId);
+  assert.deepEqual(await reads(), []);
   assert.match(await newer.locator('.prompt-bubble').textContent(), /第 2 轮/);
   assert.match(await newer.locator('.model-line').innerText(), /fixture-mini/);
   assert.match(await newer.locator('.model-line').innerText(), /high/);
   assert.equal(await older.locator('.speed-badge').innerText(), '标准');
   assert.equal(await newer.locator('.speed-badge').innerText(), '快速');
   assert.equal(await newer.locator('.policy-badge').isVisible(), true);
-  assert.equal(await older.locator('.prompt-body').textContent(), first.prompt.split('\n').slice(0, 6).join('\n'));
-  await older.getByRole('button', { name: /展开完整提示词.*10 行/ }).click();
+  assert.equal(await older.locator('.prompt-body').textContent(), first.prompt.split('\n').slice(0, 10).join('\n'));
+  await older.getByRole('button', { name: /展开完整提示词.*11 行/ }).click();
   assert.equal(await older.locator('.prompt-body').textContent(), first.prompt);
-  await newer.getByRole('button', { name: '复制指令' }).click();
+  await newer.getByRole('button', { name: '复制', exact: true }).click();
   assert.equal(await panel.evaluate(() => window.copied), live.prompt);
-  assert.equal(await newer.locator('.rail-toggle').getAttribute('aria-expanded'), 'true');
+  assert.equal(await newer.locator('.rail-toggle').getAttribute('aria-expanded'), 'false');
+  assert.match(await newer.locator('.rail-toggle').innerText(), /思考中 · npm test/);
+  assert.match(await older.locator('.rail-toggle').innerText(), /思考了 .*1 条命令/);
   assert.equal(await older.locator('.rail-toggle').getAttribute('aria-expanded'), 'false');
   assert.equal(await older.locator('pre.cmd-output').count(), 0);
   await older.locator('.rail-toggle').click();
   assert.equal(await older.locator('pre.cmd-output').count(), 0);
   await older.getByRole('button', { name: /node --version/ }).click();
+  assert.deepEqual((await reads()).map(r => [r.after_seq, r.limit]), [[0, 200]]);
   assert.equal(await older.locator('pre.cmd-output').textContent(), 'Round-one command output');
   await older.locator('.rail-toggle').click();
   assert.equal(await older.locator('pre.cmd-output').count(), 0);
   assert.equal(await older.locator('.reply-body strong').textContent(), 'Round one');
   await older.getByRole('button', { name: '复制代码' }).click();
   assert.equal((await panel.evaluate(() => window.copied)).trim(), 'const success = true;');
-  await newer.getByRole('button', { name: '导出 Markdown' }).click();
+  await newer.getByRole('button', { name: '导出' }).click();
   const report = await panel.evaluate(() => window.copied);
   for (const fragment of [first.prompt, live.prompt, 'Round-one command output', 'Progress 1']) assert.ok(report.includes(fragment), fragment);
   assert.ok(report.indexOf(first.prompt) < report.indexOf(live.prompt));
@@ -239,6 +250,44 @@ async function changeVisibility(panel, state) {
     document.dispatchEvent(new Event('visibilitychange'));
   }, state);
 }
+
+test('15 completed rounds hydrate in one response and only requested logs are fetched', async t => {
+  const { page, panel, store, live, first } = await openMonitor(t, browser, {}, { multi: true, initiallyHidden: true });
+  store.finishRun(live.runId, { status: 'completed', finalOutput: 'Checks complete' });
+  const ids = [];
+  for (let i = 3; i <= 15; i++) {
+    const { runId } = store.createRun({ ...live, prompt: 'Gemini prompt ' + i, title: 'Follow-up ' + i });
+    ids.push(runId);
+    store.recordSteer(runId, 'Guidance ' + i);
+    for (let j = 0; j < 770; j++) store.addEvent(runId, {
+      kind: 'command', status: 'completed', data: { command: 'step-' + i + '-' + j, output: 'log' },
+    });
+    store.finishRun(runId, { status: 'completed', finalOutput: 'GPT answer ' + i });
+  }
+  await changeVisibility(panel, 'visible');
+  const reads = () => page.evaluate(() => window.requests.filter(r => r.params?.name === 'app_get_state')
+    .map(r => r.params.arguments));
+  await panel.locator('.dialogue-turn').nth(14).waitFor();
+  assert.equal((await reads()).length, 1);
+  assert.equal((await reads())[0].detail_only, true);
+  const body = await panel.locator('#timeline').innerText();
+  for (let i = 3; i <= 15; i++) {
+    assert.ok(body.includes('Gemini prompt ' + i));
+    assert.ok(body.includes('GPT answer ' + i));
+    assert.ok(body.includes('Guidance ' + i));
+  }
+  assert.ok(body.includes(first.prompt.split('\n')[0]) && body.includes('Ready for the follow-up.'));
+  assert.ok(body.includes(live.prompt) && body.includes('Checks complete'));
+  assert.doesNotMatch(body, /正在读取提示词/);
+  assert.equal(await panel.locator('.step-row').count(), 0);
+  const older = panel.locator('.dialogue-turn[data-run-id="' + ids[0] + '"]');
+  await older.locator('.rail-toggle').click();
+  await older.getByText('step-3-769', { exact: true }).waitFor();
+  const loaded = (await reads()).filter(a => !a.detail_only);
+  assert.deepEqual(loaded.map(r => r.after_seq), [0, 200, 400, 600]);
+  assert.ok(loaded.every(a => a.selected_run_id === ids[0]));
+  assert.equal(await older.locator('.steer-bubble').count(), 1);
+});
 
 test('a pane opened hidden requests its first snapshot on reveal', async t => {
   const { page, panel, live } = await openMonitor(t, browser, {}, { initiallyHidden: true });
@@ -270,6 +319,7 @@ test('a stop acknowledged while hidden refreshes the terminal turn on reveal', a
 test('a hidden pane ignores pending telemetry and refreshes immediately when visible', async t => {
   const { page, panel, live, nextPoll, deliver, call, updateCommand } = await openMonitor(t, browser);
   const pending = await nextPoll();
+  await panel.locator('.rail-toggle').click();
   const count = () => page.evaluate(() => window.requests.filter(r => r.params?.name === 'app_get_state').length);
   await changeVisibility(panel, 'hidden');
   const before = await count();
